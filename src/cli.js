@@ -324,7 +324,7 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
       console.error('❌ Cannot find gsd-qdrant-template.js. Package may be corrupted.');
       process.exit(1);
     }
-    const { GSDKnowledgeSync } = require(templatePath);
+    const { GSDKnowledgeSync, setupShutdownHandler } = require(templatePath);
     const sync = new GSDKnowledgeSync();
     // Override project root if --project was passed
     if (process.argv.includes('--project')) {
@@ -332,6 +332,7 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
       sync.projectName = basename(process.argv[projIdx + 1]);
     }
     await sync.init();
+    setupShutdownHandler(sync);
     const summary = await sync.syncToGsdMemory();
     console.log(`✅ Initial sync complete! Indexed: ${summary.total}`);
     console.log('\n✅ Setup complete. Use `gsd-qdrant-knowledge context <query>` to search.');
@@ -556,8 +557,10 @@ async function runContext(query) {
   const intent = intentDetector.detectIntent(query);
   const qdrantFilter = intentDetector.buildQdrantFilter(intent);
 
+  const { setupShutdownHandler } = require(templatePath);
   const sync = new GSDKnowledgeSync();
   await sync.init();
+  setupShutdownHandler(sync);
 
   const embeddedQuery = intentDetector.extractKeywords(query) || query;
   const vector = await sync.embedText(embeddedQuery);
