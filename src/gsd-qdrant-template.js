@@ -5,6 +5,7 @@ const { promises: fs, existsSync } = require('fs');
 const { join, basename, extname, relative, dirname, resolve } = require('path');
 const crypto = require('crypto');
 const { calculateCompositeScore } = require('./re-ranking');
+const { QdrantProcessManager } = require('./qdrant-process-manager');
 
 const QDRANT_URL = process.env.QDRANT_URL || 'http://localhost:6333';
 
@@ -61,6 +62,7 @@ const GSD_PROJECT_FILES = new Set([
 
 class GSDKnowledgeSync {
   constructor() {
+    this.qdrantManager = new QdrantProcessManager();
     this.client = new QdrantClient({ url: QDRANT_URL });
     this.projectName = basename(PROJECT_ROOT);
     this.collectionName = process.env.COLLECTION_NAME || 'gsd_memory'; // Unified collection for all projects
@@ -81,6 +83,8 @@ class GSDKnowledgeSync {
   }
 
   async init() {
+    // Ensure Qdrant is running before any database operation
+    await this.qdrantManager.start();
     await this.ensureCollection(this.collectionName);
     try {
       const { pipeline, env } = require('@xenova/transformers');
@@ -1241,4 +1245,20 @@ class GSDKnowledgeSync {
   }
 }
 
-module.exports = { GSDKnowledgeSync };
+// ─── Graceful shutdown ───────────────────────────────────────────────
+
+function setupShutdownHandler(syncInstance) {
+  const shutdown = async () => {
+    try {
+      await syncInstance.qdrantManager.stop();
+    } catch (err) {
+      console.error('[Qdrant] Shutdown error:', err.message);
+    }
+    process.exit(0);
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+module.exports = { GSDKnowledgeSync, setupShutdownHandler };
