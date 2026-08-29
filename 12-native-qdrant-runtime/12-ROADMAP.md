@@ -1,25 +1,30 @@
 # M012: Sostituzione Docker con Qdrant nativo gestito
 
-**Vision:** Sostituire il deployment Docker di Qdrant con un runtime nativo gestito direttamente da GSD: binary extraction, child process management, health check, embedded Web UI serving, e shutdown pulito.
+**Vision:** Sostituire Docker con un runtime Qdrant nativo gestito da GSD: binary extraction, health check, port detection, persistence, Web UI embedded, cleanup.
 
 ## Slices
 
-- [ ] **M012-S01: Process manager - binary launch, health check, shutdown** `risk:medium` `depends:[]`
-  > After this: gsd-qdrant-knowledge sync avvia Qdrant, health check passa, sync eseguito, shutdown pulito
+- [ ] **S01: Process manager - binary launch, health check, shutdown** `risk:high` `depends:[]`
 
-- [ ] **M012-S02: Web UI embedded - asset download, embedding, serving dashboard** `risk:medium` `depends:[M012-S01]`
-  > After this: localhost:6333/dashboard mostra Web UI Qdrant
+  > After this: gsd-qdrant-knowledge sync avvia Qdrant se non attivo, attende health check, esegue sync, ferma Qdrant alla chiusura
 
-- [ ] **M012-S03: Port conflict detection - rilevamento Qdrant esistente e riutilizzo** `risk:medium` `depends:[M012-S01]`
-  > After this: Con Docker Qdrant in esecuzione su 6333, sync lo riutilizza senza errori
+- [ ] **S02: Web UI embedded - asset download, embedding, serving dashboard** `risk:medium` `depends:[S01]`
 
-- [ ] **M012-S04: Persistence + configuration + logging** `risk:medium` `depends:[M012-S01]`
-  > After this: Dati indicizzati sopravvivono tra riavvii, configurazione leggibile, log separati
+  > After this: localhost:6333/dashboard mostra la Web UI di Qdrant
 
-- [ ] **M012-S05: Cleanup + migration + final integration** `risk:medium` `depends:[M012-S01,M012-S02,M012-S03]`
-  > After this: npm uninstall pulisce tutto, migration guide permette a utenti Docker di migrare
+- [ ] **S03: Port conflict detection - rilevamento Qdrant esistente e riutilizzo** `risk:medium` `depends:[S01]`
+
+  > After this: Con Docker Qdrant attivo su 6333, sync lo riutilizza senza errori
+
+- [ ] **S04: Persistence + configuration + logging** `risk:medium` `depends:[S01]`
+
+  > After this: I dati indicizzati sopravvivono tra riavvii della CLI
+
+- [ ] **S05: Cleanup + migration + final integration** `risk:low` `depends:[S01,S02,S03,S04]`
+  > After this: npm uninstall gsd-qdrant-knowledge rimuove tutto, migration guide per utenti Docker
 
 ## Boundary Map
 
 Not provided.
-<!-- gsd:state-version=43:0 -->
+
+<!-- gsd:state-version=150:0 -->
