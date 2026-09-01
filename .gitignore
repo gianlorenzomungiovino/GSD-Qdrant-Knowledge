@@ -78,31 +78,3 @@ com[1-9]
 com[1-9].*
 lpt[1-9]
 lpt[1-9].*
-
-# ── GSD baseline (auto-generated) ──
-.gsd-worktrees/
-
-# ── GSD baseline (auto-generated) ──
-.gsd-migration-import-*/
-.gsd/activity/
-.gsd/audit/
-.gsd/backups/
-.gsd/forensics/
-.gsd/migration-applications/
-.gsd/recovery-applications/
-.gsd/runtime/
-.gsd/worktrees/
-.gsd/parallel/
-.gsd/auto.lock
-.gsd/metrics.json
-.gsd/completed-units*.json
-.gsd/state-manifest.json
-.gsd/state.json
-.gsd/STATE.md
-.gsd/gsd.db*
-.gsd/journal/
-.gsd/doctor-history.jsonl
-.gsd/event-log.jsonl
-.gsd/DISCUSSION-MANIFEST.json
-.gsd/milestones/**/*-CONTINUE.md
-.gsd/milestones/**/continue.md
