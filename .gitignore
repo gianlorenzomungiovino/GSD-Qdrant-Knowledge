@@ -34,6 +34,7 @@ vendor/
 coverage/
 .cache/
 tmp/
+.gsd-worktrees/
 
 # npm authentication
 .npmrc
