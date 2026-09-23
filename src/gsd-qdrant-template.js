@@ -362,27 +362,29 @@ class GSDKnowledgeSync {
 
     let hits = [];
     try {
-      hits = await this.client.search(this.collectionName, { 
-        vector: { name: this.vectorName, vector },
+      const prefetchResult = await this.client.query(this.collectionName, {
         prefetch: {
-          query: { name: this.vectorName, vector },
+          query: { nearest: { name: this.vectorName, vector } },
           limit: prefetchLimit,
         },
+        query: { nearest: { name: this.vectorName, vector } },
         limit: Math.min(limit * 2, prefetchLimit),
-        with_payload: true, 
-        with_vector: false
+        with_payload: true,
+        with_vector: false,
       });
+      hits = prefetchResult.points;
     } catch (prefetchErr) {
       // Fallback: plain search if prefetch fails (e.g. version incompatibility)
       if (process.env.GSD_QDRANT_VERBOSE === '1') {
         console.warn('[qdrant] prefetch not supported, falling back to search');
       }
-      hits = await this.client.search(this.collectionName, { 
-        vector: { name: this.vectorName, vector }, 
+      const fallbackResult = await this.client.query(this.collectionName, {
+        query: { nearest: { name: this.vectorName, vector } },
         limit: prefetchLimit,
-        with_payload: true, 
-        with_vector: false
+        with_payload: true,
+        with_vector: false,
       });
+      hits = fallbackResult.points;
     }
 
     const elapsed = Date.now() - t0;
