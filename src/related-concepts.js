@@ -258,12 +258,13 @@ async function findRelatedConcepts(sync, collectionName, query, rankedResults, o
   // Perform secondary Qdrant search
   let secondaryHits;
   try {
-    secondaryHits = await sync.client.search(collectionName, {
-      vector: { name: vectorName, vector },
+    const secondaryResult = await sync.client.query(collectionName, {
+      query: { nearest: { name: vectorName, vector } },
       limit: Math.max(limit * 2, 30), // prefetch-style: get more candidates
       with_payload: true,
       with_vector: false,
     });
+    secondaryHits = secondaryResult.points;
   } catch (err) {
     return [];
   }
