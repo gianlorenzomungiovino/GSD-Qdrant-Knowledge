@@ -70,8 +70,8 @@ async function findRelatedDocs(sync, collectionName, rankedResults, options = {}
   // Search for docs
   let hits;
   try {
-    hits = await sync.client.search(collectionName, {
-      vector: { name: vectorName, vector },
+    const searchResult = await sync.client.query(collectionName, {
+      query: { nearest: { name: vectorName, vector } },
       limit: Math.max(limit * 3, 15),
       with_payload: true,
       with_vector: false,
@@ -79,6 +79,7 @@ async function findRelatedDocs(sync, collectionName, rankedResults, options = {}
         must: [{ key: 'type', match: { value: 'doc' } }],
       },
     });
+    hits = searchResult.points;
   } catch (err) {
     return [];
   }
