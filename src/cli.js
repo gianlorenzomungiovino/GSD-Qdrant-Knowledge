@@ -575,7 +575,7 @@ async function runContext(query) {
   let groupCount = 0;
   try {
     const groupConfig = {
-      vector: { name: sync.vectorName, vector },
+      query: { nearest: { name: sync.vectorName, vector } },
       group_by: 'source',
       group_size: GROUP_SIZE,
       limit: LIMIT * 3,
@@ -584,7 +584,7 @@ async function runContext(query) {
     };
     if (qdrantFilter) groupConfig.filter = qdrantFilter;
 
-    const groupedResults = await sync.client.searchPointGroups(sync.collectionName, groupConfig);
+    const groupedResults = await sync.client.queryGroups(sync.collectionName, groupConfig);
     groupCount = groupedResults.groups.length;
     for (const group of groupedResults.groups) {
       hits = hits.concat(group.hits);
@@ -592,13 +592,14 @@ async function runContext(query) {
   } catch (groupErr) {
     try {
       const searchConfig = {
-        vector: { name: sync.vectorName, vector },
+        query: { nearest: { name: sync.vectorName, vector } },
         limit: LIMIT * 10,
         with_payload: true,
         with_vector: false,
       };
       if (qdrantFilter) searchConfig.filter = qdrantFilter;
-      const rawHits = await sync.client.search(sync.collectionName, searchConfig);
+      const searchResult = await sync.client.query(sync.collectionName, searchConfig);
+      const rawHits = searchResult.points;
       const sourceCounts = {};
       for (const hit of rawHits) {
         const src = hit.payload && hit.payload.source;
