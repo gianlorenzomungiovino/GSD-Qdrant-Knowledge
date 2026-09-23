@@ -171,15 +171,14 @@ function createMcpServer() {
 
         let hits = [];
         try {
-          const searchConfig = {
-            vector: { name: CONFIG.vectorName, vector },
+          const rawHits = await sync.client.query(CONFIG.collectionName, {
+            query: { nearest: { name: CONFIG.vectorName, vector } },
             limit: LIMIT * 2,
             with_payload: true,
             with_vector: false,
-          };
-          if (qdrantFilter) searchConfig.filter = qdrantFilter;
-          const rawHits = await sync.client.search(CONFIG.collectionName, searchConfig);
-          hits = rawHits;
+            ...(qdrantFilter ? { filter: qdrantFilter } : {}),
+          });
+          hits = rawHits.points;
         } catch (searchErr) {
           console.warn('[qdrant] search failed:', searchErr.message);
         }
@@ -304,8 +303,8 @@ function createMcpServer() {
         let contextDocs = [];
         try {
           const queryVector = await sync.embedText(task);
-          const docHits = await sync.client.search(CONFIG.collectionName, {
-            vector: { name: CONFIG.vectorName, vector: queryVector },
+          const docHits = await sync.client.query(CONFIG.collectionName, {
+            query: { nearest: { name: CONFIG.vectorName, vector: queryVector } },
             limit: 10,
             with_payload: true,
             with_vector: false,
@@ -319,7 +318,7 @@ function createMcpServer() {
 
           // Take top docs that aren't already in results
           const existingSources = new Set(rankedHits.map(h => h.payload?.source));
-          for (const point of docHits) {
+          for (const point of docHits.points) {
             const source = point.payload?.source;
             if (!source || existingSources.has(source)) continue;
             if (point.score >= 0.40) {
