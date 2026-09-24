@@ -49,6 +49,25 @@ function parseArgs(argv) {
   return { positional, args };
 }
 
+/**
+ * Extract configuration flags from CLI args.
+ * CLI flags override process.env which overrides defaults.
+ */
+function parseCliConfigFlags(cliArgs) {
+  return {
+    QDRANT_URL: cliArgs['qdrant-url'] || process.env.QDRANT_URL || DEFAULT_QDRANT_URL,
+    COLLECTION_NAME: cliArgs['collection'] || process.env.COLLECTION_NAME || 'gsd_memory',
+    VECTOR_NAME: cliArgs['vector'] || process.env.VECTOR_NAME || 'bge-m3-1024',
+    EMBEDDING_MODEL: cliArgs['embedding-model'] || process.env.EMBEDDING_MODEL || 'Xenova/bge-m3',
+    EMBEDDING_DIMENSIONS: cliArgs['embedding-dimensions'] || process.env.EMBEDDING_DIMENSIONS || '1024',
+    QDRANT_QUANTIZATION: cliArgs['quantization'] !== undefined ? cliArgs['quantization'] : (process.env.QDRANT_QUANTIZATION || 'turbo'),
+    QDRANT_TURBO_BITS: cliArgs['turbo-bits'] || process.env.QDRANT_TURBO_BITS || 'bits4',
+    QDRANT_CHUNK_MAX: cliArgs['chunk-max'] || process.env.QDRANT_CHUNK_MAX || '1500',
+    QDRANT_CHUNK_OVERLAP: cliArgs['chunk-overlap'] || process.env.QDRANT_CHUNK_OVERLAP || '200',
+    GSD_QDRANT_VERBOSE: cliArgs['verbose'] ? '1' : (process.env.GSD_QDRANT_VERBOSE || ''),
+  };
+}
+
 // ─── MCP Server path resolution (for .mcp.json generation) ───────────
 
 /**
@@ -200,10 +219,9 @@ async function ensureQdrantRunning() {
 async function setupProject() {
   console.log('🚀 GSD + Qdrant — Project Setup\n');
 
+  const { positional, args } = parseArgs(process.argv);
+  const config = parseCliConfigFlags(args);
   const mcpCommand = getMcpServerCommand();
-  const qdrantUrl = process.env.QDRANT_URL || DEFAULT_QDRANT_URL;
-  const collectionName = process.env.COLLECTION_NAME || 'gsd_memory';
-  const vectorName = process.env.VECTOR_NAME || 'bge-m3-1024';
 
   // 1. Check for old installation artifacts
   const oldToolDir = join(PROJECT_ROOT, OLD_TOOL_DIR_NAME);
@@ -224,9 +242,9 @@ async function setupProject() {
     command: mcpCommand.command,
     args: [...(mcpCommand.args || []), '--project', PROJECT_ROOT],
     env: {
-      QDRANT_URL: qdrantUrl,
-      COLLECTION_NAME: collectionName,
-      VECTOR_NAME: vectorName,
+      QDRANT_URL: config.QDRANT_URL,
+      COLLECTION_NAME: config.COLLECTION_NAME,
+      VECTOR_NAME: config.VECTOR_NAME,
     },
   };
 
@@ -325,7 +343,9 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
       process.exit(1);
     }
     const { GSDKnowledgeSync, setupShutdownHandler } = require(templatePath);
-    const sync = new GSDKnowledgeSync();
+    const { args } = parseArgs(process.argv);
+    const config = parseCliConfigFlags(args);
+    const sync = new GSDKnowledgeSync(config);
     // Override project root if --project was passed
     if (process.argv.includes('--project')) {
       const projIdx = process.argv.indexOf('--project');
@@ -374,13 +394,13 @@ function migrateProject() {
 
 async function uninstallProjectArtifacts() {
   // Step 1: Clean up Qdrant collection
-  const qdrantUrl = process.env.QDRANT_URL || DEFAULT_QDRANT_URL;
+  const config = parseCliConfigFlags({});
   try {
     const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
     if (templatePath) {
       const { GSDKnowledgeSync } = require(templatePath);
       const sync = new GSDKnowledgeSync();
-      sync.client = new (require('@qdrant/js-client-rest').QdrantClient)({ url: qdrantUrl });
+      sync.client = new (require('@qdrant/js-client-rest').QdrantClient)({ url: config.QDRANT_URL });
       const deleted = await sync.deleteAllProjectPoints();
       if (deleted > 0) {
         console.log(`🧹 Qdrant: Deleted ${deleted} point(s) for project '${sync.projectName}'`);
@@ -524,8 +544,10 @@ async function runSync() {
       console.error('❌ Cannot find gsd-qdrant-template.js.');
       process.exit(1);
     }
+    const { args } = parseArgs(process.argv);
+    const config = parseCliConfigFlags(args);
     const { GSDKnowledgeSync } = require(templatePath);
-    const sync = new GSDKnowledgeSync();
+    const sync = new GSDKnowledgeSync(config);
     await sync.init();
     const summary = await sync.syncToGsdMemory();
     console.log(`✅ Sync complete: ${summary.total} indexed, ${summary.deleted || 0} orphans deleted`);
@@ -557,8 +579,10 @@ async function runContext(query) {
   const intent = intentDetector.detectIntent(query);
   const qdrantFilter = intentDetector.buildQdrantFilter(intent);
 
+  const { args } = parseArgs(process.argv);
+  const config = parseCliConfigFlags(args);
   const { setupShutdownHandler } = require(templatePath);
-  const sync = new GSDKnowledgeSync();
+  const sync = new GSDKnowledgeSync(config);
   await sync.init();
   setupShutdownHandler();
 

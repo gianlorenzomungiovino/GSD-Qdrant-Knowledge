@@ -60,22 +60,30 @@ const GSD_PROJECT_FILES = new Set([
 ]);
 
 class GSDKnowledgeSync {
-  constructor() {
-    this.client = new QdrantClient({ url: QDRANT_URL });
+  constructor(options = {}) {
+    // CLI flags override process.env (which overrides defaults)
+    const cfg = {
+      QDRANT_URL: options.QDRANT_URL || QDRANT_URL,
+      COLLECTION_NAME: options.COLLECTION_NAME || process.env.COLLECTION_NAME || 'gsd_memory',
+      VECTOR_NAME: options.VECTOR_NAME || process.env.VECTOR_NAME || 'bge-m3-1024',
+      EMBEDDING_MODEL: options.EMBEDDING_MODEL || process.env.EMBEDDING_MODEL || 'Xenova/bge-m3',
+      EMBEDDING_DIMENSIONS: options.EMBEDDING_DIMENSIONS || process.env.EMBEDDING_DIMENSIONS || '1024',
+      QDRANT_QUANTIZATION: options.QDRANT_QUANTIZATION !== undefined ? options.QDRANT_QUANTIZATION : (process.env.QDRANT_QUANTIZATION || 'turbo'),
+      QDRANT_TURBO_BITS: options.QDRANT_TURBO_BITS || process.env.QDRANT_TURBO_BITS || 'bits4',
+      QDRANT_CHUNK_MAX: options.QDRANT_CHUNK_MAX || process.env.QDRANT_CHUNK_MAX || '1500',
+      QDRANT_CHUNK_OVERLAP: options.QDRANT_CHUNK_OVERLAP || process.env.QDRANT_CHUNK_OVERLAP || '200',
+    };
+
+    this.client = new QdrantClient({ url: cfg.QDRANT_URL });
     this.projectName = basename(PROJECT_ROOT);
-    this.collectionName = process.env.COLLECTION_NAME || 'gsd_memory'; // Unified collection for all projects
-    // bge-m3: multilingual (100+ languages), optimized for retrieval, 1024-dim Cosine embeddings.
-    // Replaces codebert-base which was English-only and performed poorly on non-English queries.
-    this.vectorName = process.env.VECTOR_NAME || 'bge-m3-1024';
-    this.embeddingDimensions = parseInt(process.env.EMBEDDING_DIMENSIONS || '1024', 10);
-    this.embeddingModel = process.env.EMBEDDING_MODEL || 'Xenova/bge-m3';
+    this.collectionName = cfg.COLLECTION_NAME;
+    this.vectorName = cfg.VECTOR_NAME;
+    this.embeddingDimensions = parseInt(cfg.EMBEDDING_DIMENSIONS, 10);
+    this.embeddingModel = cfg.EMBEDDING_MODEL;
 
     // TurboQuant configuration (Qdrant 1.18+)
-    // TQ4 = 4-bit TurboQuant: 8x compression vs F32 (2x scalar quantization), 95.6% recall (measured on 39,853 points)
-    // Set QDRANT_QUANTIZATION=turbo to enable. Values: turbo (default), none
-    // QDRANT_TURBO_BITS: encoding depth (default: bits4). Options: bits4, bits2, bits1_5, bits1
-    this.quantizationEnabled = process.env.QDRANT_QUANTIZATION !== 'none';
-    this.turboBits = process.env.QDRANT_TURBO_BITS || 'bits4'; // bits4, bits2, bits1_5, bits1
+    this.quantizationEnabled = cfg.QDRANT_QUANTIZATION !== 'none';
+    this.turboBits = cfg.QDRANT_TURBO_BITS;
     this.turboAlwaysRam = process.env.QDRANT_TURBO_ALWAYS_RAM !== 'false'; // default: true
     this.pipeline = null;
   }
