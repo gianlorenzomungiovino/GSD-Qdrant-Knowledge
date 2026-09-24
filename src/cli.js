@@ -582,6 +582,27 @@ async function showStatus() {
   }
 }
 
+async function deleteCollection(collectionName) {
+  const { args } = parseArgs(process.argv);
+  const config = parseCliConfigFlags(args);
+
+  const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
+  if (!templatePath) {
+    console.log('❌ Template not found');
+    return;
+  }
+
+  const { GSDKnowledgeSync } = require(templatePath);
+  const sync = new GSDKnowledgeSync(config);
+
+  try {
+    await sync.client.deleteCollection(collectionName);
+    console.log(`✅ Collection '${collectionName}' deleted`);
+  } catch (err) {
+    console.log(`❌ Delete failed: ${err.message}`);
+  }
+}
+
 // ─── MCP registration helpers ────────────────────────────────────────
 
 function removeRootMcpRegistration() {
