@@ -332,7 +332,7 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
       sync.projectName = basename(process.argv[projIdx + 1]);
     }
     await sync.init();
-    setupShutdownHandler(sync);
+    setupShutdownHandler();
     const summary = await sync.syncToGsdMemory();
     console.log(`✅ Initial sync complete! Indexed: ${summary.total}`);
     console.log('\n✅ Setup complete. Use `gsd-qdrant-knowledge context <query>` to search.');
@@ -560,7 +560,7 @@ async function runContext(query) {
   const { setupShutdownHandler } = require(templatePath);
   const sync = new GSDKnowledgeSync();
   await sync.init();
-  setupShutdownHandler(sync);
+  setupShutdownHandler();
 
   const embeddedQuery = intentDetector.extractKeywords(query) || query;
   const vector = await sync.embedText(embeddedQuery);

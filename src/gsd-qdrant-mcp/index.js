@@ -14,7 +14,6 @@ const { z } = require('zod');
 const { QdrantClient } = require('@qdrant/js-client-rest');
 const path = require('path');
 const fs = require('fs');
-const { QdrantProcessManager } = require('../qdrant-process-manager');
 
 function getSiblingStem(source) {
   if (!source || typeof source !== 'string') return null;
@@ -539,33 +538,16 @@ function createMcpServer() {
 }
 
 // Start the server
-const qdrantManager = new QdrantProcessManager();
-
 async function main() {
-  try {
-    await qdrantManager.start();
-  } catch (err) {
-    console.error('Failed to start Qdrant:', err.message);
-    process.exit(1);
-  }
-
   const server = createMcpServer();
   const transport = new StdioServerTransport();
 
-  // Graceful shutdown
-  const shutdown = async () => {
-    try {
-      await qdrantManager.stop();
-    } catch (err) {
-      console.error('[Qdrant] Shutdown error:', err.message);
-    }
-    process.exit(0);
-  };
+  await server.connect(transport);
 
+  // Graceful shutdown
+  const shutdown = () => process.exit(0);
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
-
-  await server.connect(transport);
 }
 
 main().catch((err) => {
