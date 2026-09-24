@@ -1,0 +1,66 @@
+GSD-Qdrant Knowledge — Variabili e Flag CLI (valori default)
+
+================================================================
+FLAG CLI (metodo principale — nessun file necessario)
+================================================================
+
+gsd-qdrant-knowledge setup --turbo-bits bits4 --quantization turbo
+
+================================================================
+VARIABILI DEFAULT (per riferimento)
+================================================================
+
+QDRANT_URL            = http://localhost:6333
+COLLECTION_NAME       = gsd_memory
+VECTOR_NAME           = bge-m3-1024
+EMBEDDING_MODEL       = Xenova/bge-m3
+EMBEDDING_DIMENSIONS  = 1024
+QDRANT_QUANTIZATION   = turbo
+QDRANT_TURBO_BITS     = bits4
+QDRANT_TURBO_ALWAYS_RAM = true
+QDRANT_CHUNK_MAX      = 1500
+QDRANT_CHUNK_OVERLAP  = 200
+GSD_QDRANT_VERBOSE    = (disabilitato)
+
+================================================================
+FLAG CLI EQUIVALENTI
+================================================================
+
+--qdrant-url            → QDRANT_URL
+--collection            → COLLECTION_NAME
+--vector                → VECTOR_NAME
+--embedding-model       → EMBEDDING_MODEL
+--embedding-dimensions  → EMBEDDING_DIMENSIONS
+--quantization          → QDRANT_QUANTIZATION (turbo | none)
+--turbo-bits            → QDRANT_TURBO_BITS (bits4 | bits2 | bits1_5 | bits1)
+--chunk-max             → QDRANT_CHUNK_MAX
+--chunk-overlap         → QDRANT_CHUNK_OVERLAP
+--verbose               → GSD_QDRANT_VERBOSE (1 = enabled)
+
+================================================================
+TURBOQUANT — QUANDO USARE OGNI BITS
+================================================================
+
+bits4 (default, 8x compression)  → buon compromesso, recall 95.6%
+bits2 (16x compression)          → poco disco, recall leggermente inferiore
+bits1_5 (24x compression)        → space critico, recall più bassa
+bits1 (32x compression)          → compression massima, recall minima
+none                             → massima accuracy, massimo spazio
+
+================================================================
+MCP SERVER (separato dal CLI)
+================================================================
+
+Il MCP server legge le variabili da .mcp.json → env:
+
+"mcpServers": {
+  "gsd-qdrant": {
+    "command": "...",
+    "args": ["--project", "/percorso/progetto"],
+    "env": {
+      "QDRANT_URL": "http://localhost:6333",
+      "COLLECTION_NAME": "gsd_memory",
+      "VECTOR_NAME": "bge-m3-1024"
+    }
+  }
+}
