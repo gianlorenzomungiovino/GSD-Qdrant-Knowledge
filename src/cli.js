@@ -345,8 +345,6 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
     const { GSDKnowledgeSync, setupShutdownHandler } = require(templatePath);
     const { args } = parseArgs(process.argv);
     const config = parseCliConfigFlags(args);
-    const compMap = { bits4: '8x', bits2: '16x', bits1_5: '24x', bits1: '32x' };
-    const comp = compMap[config.QDRANT_TURBO_BITS] || 'N/A';
     const sync = new GSDKnowledgeSync(config);
     // Override project root if --project was passed
     if (process.argv.includes('--project')) {
@@ -357,11 +355,7 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
     setupShutdownHandler();
     const summary = await sync.syncToGsdMemory();
     console.log(`✅ Initial sync complete! Indexed: ${summary.total}`);
-    console.log(`\n✅ Setup complete.`);
-    console.log(`   Collection : ${config.COLLECTION_NAME}`);
-    console.log(`   Quantization: ${config.QDRANT_QUANTIZATION === 'none' ? 'none' : `${config.QDRANT_TURBO_BITS} (${comp} compression)`}`);
-    console.log(`   Use \`gsd-qdrant-knowledge status\` to view full configuration.`);
-    console.log(`   Use \`gsd-qdrant-knowledge context <query>\` to search.`);
+    console.log('\n✅ Setup complete. Use `gsd-qdrant-knowledge context <query>` to search.');
   } catch (syncErr) {
     console.error('\n❌ Initial sync failed.');
     console.error('   Error:', syncErr.message);
@@ -495,81 +489,88 @@ async function removeFromGitignore(projectRoot, entry) {
 async function showStatus() {
   console.log('🔍 GSD-Qdrant — Status\n');
 
-  // 1. CLI configuration (current invocation)
   const { args } = parseArgs(process.argv);
   const config = parseCliConfigFlags(args);
 
-  console.log('CLI Configuration (current invocation):');
-  console.log(`  QDRANT_URL            = ${config.QDRANT_URL}`);
-  console.log(`  COLLECTION_NAME       = ${config.COLLECTION_NAME}`);
-  console.log(`  VECTOR_NAME           = ${config.VECTOR_NAME}`);
-  console.log(`  EMBEDDING_MODEL       = ${config.EMBEDDING_MODEL}`);
-  console.log(`  EMBEDDING_DIMENSIONS  = ${config.EMBEDDING_DIMENSIONS}`);
-  console.log(`  QDRANT_QUANTIZATION   = ${config.QDRANT_QUANTIZATION}`);
-  console.log(`  QDRANT_TURBO_BITS     = ${config.QDRANT_TURBO_BITS}`);
-  console.log(`  QDRANT_CHUNK_MAX      = ${config.QDRANT_CHUNK_MAX}`);
-  console.log(`  QDRANT_CHUNK_OVERLAP  = ${config.QDRANT_CHUNK_OVERLAP}`);
-  console.log(`  GSD_QDRANT_VERBOSE    = ${config.GSD_QDRANT_VERBOSE || '(disabled)'}`);
-  console.log();
+  const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
+  if (!templatePath) {
+    console.log('❌ Template not found');
+    return;
+  }
 
-  // Compression info
-  const compMap = { bits4: '8x', bits2: '16x', bits1_5: '24x', bits1: '32x' };
-  const comp = compMap[config.QDRANT_TURBO_BITS] || 'N/A';
-  console.log(`  → TurboQuant: ${config.QDRANT_QUANTIZATION === 'none' ? 'disabled' : `${config.QDRANT_TURBO_BITS} (${comp} compression)`}`);
-  console.log();
+  const { GSDKnowledgeSync } = require(templatePath);
+  const sync = new GSDKnowledgeSync(config);
 
-  // 2. MCP server configuration
+  // ── Collection status ──
+  try {
+    const count = await sync.client.count(config.COLLECTION_NAME);
+    const info = await sync.client.getCollection(config.COLLECTION_NAME);
+
+    console.log('Collection:');
+    console.log(`  Name       : ${config.COLLECTION_NAME}`);
+    console.log(`  Points     : ${count.count || count.total || 0}`);
+    console.log(`  Vectors    : ${info?.config?.vector?.size || 'N/A'}`);
+    console.log(`  Distance   : ${(info?.config?.distance || 'N/A').toUpperCase()}`);
+    console.log(`  Shards     : ${info?.shards_count || info?.number_of_shards || 1}`);
+
+    // Quantization
+    const quantConfig = info?.config?.quantization_config;
+    if (quantConfig?.turbo) {
+      const compMap = { bits4: '8x', bits2: '16x', bits1_5: '24x', bits1: '32x' };
+      const comp = compMap[quantConfig.turbo.bits] || 'N/A';
+      console.log(`  Quantization: Turbo (${quantConfig.turbo.bits}, ${comp})`);
+    } else if (quantConfig?.scalar) {
+      console.log(`  Quantization: Scalar (${quantConfig.scalar.type || 'unknown'})`);
+    } else {
+      console.log(`  Quantization: none`);
+    }
+
+    // Segments
+    const segments = info?.segments || {};
+    const segmentEntries = Object.entries(segments);
+    if (segmentEntries.length > 0) {
+      console.log('\n  Segments:');
+      for (const [type, seg] of segmentEntries) {
+        console.log(`    ${type}: ${seg.vector_data?.points_count || 0} points`);
+      }
+    }
+  } catch (err) {
+    console.log(`❌ Collection not found or error: ${err.message}`);
+  }
+
+  // ── Server status ──
+  try {
+    const allCollections = await sync.client.getCollections();
+    const collections = allCollections?.collections || [];
+
+    console.log(`\nServer:`);
+    console.log(`  URL        : ${config.QDRANT_URL}`);
+    console.log(`  Collections: ${collections.length}`);
+
+    if (collections.length > 0) {
+      console.log('\n  Collections:');
+      for (const col of collections) {
+        const name = col.name || col;
+        const count = await sync.client.count(name).catch(() => ({ count: 0 }));
+        console.log(`    ${name}: ${count.count || 0} points`);
+      }
+    }
+  } catch (err) {
+    console.log(`\n❌ Server connection failed: ${err.message}`);
+  }
+
+  // ── MCP config ──
   const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
   if (existsSync(mcpJsonPath)) {
     const mcpConfig = readJsonFile(mcpJsonPath, null);
     const serverConfig = mcpConfig?.mcpServers?.['gsd-qdrant'];
     if (serverConfig) {
-      console.log('MCP Server Configuration:');
-      console.log(`  Command  : ${serverConfig.command}`);
-      console.log(`  Args     : ${serverConfig.args?.join(' ')}`);
-      if (serverConfig.env) {
-        console.log('  Env:');
-        for (const [key, value] of Object.entries(serverConfig.env)) {
-          console.log(`    ${key} = ${value}`);
-        }
-      }
-      console.log();
+      console.log(`\nMCP Server: configured`);
     } else {
-      console.log('MCP Server: not configured in .mcp.json');
-      console.log();
+      console.log(`\nMCP Server: not configured`);
     }
   } else {
-    console.log('MCP Server: .mcp.json not found');
-    console.log();
-  }
-
-  // 3. Collection status
-  try {
-    const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
-    if (templatePath) {
-      const { GSDKnowledgeSync } = require(templatePath);
-      const sync = new GSDKnowledgeSync(config);
-      const count = await sync.client.count(config.COLLECTION_NAME);
-      console.log(`Collection: ${config.COLLECTION_NAME}`);
-      console.log(`  Points   : ${count.count || count.total || 0}`);
-
-      // Check quantization config
-      try {
-        const info = await sync.client.getCollection(config.COLLECTION_NAME);
-        const quantConfig = info?.config?.quantization_config;
-        if (quantConfig?.turbo) {
-          console.log(`  Quantization: Turbo (${quantConfig.turbo.bits})`);
-        } else {
-          console.log(`  Quantization: none`);
-        }
-      } catch (_) {
-        // Collection doesn't exist or can't be read
-      }
-      console.log();
-    }
-  } catch (err) {
-    console.log(`Collection: unable to read (Qdrant connection issue: ${err.message})`);
-    console.log();
+    console.log(`\nMCP Server: .mcp.json not found`);
   }
 }
 
@@ -819,6 +820,16 @@ async function main() {
 
   if (command === 'status') {
     await showStatus();
+    return;
+  }
+
+  if (command === 'delete') {
+    const collectionName = positional[1];
+    if (!collectionName) {
+      console.log('Usage: gsd-qdrant-knowledge delete <collection-name>');
+      return;
+    }
+    await deleteCollection(collectionName);
     return;
   }
 
