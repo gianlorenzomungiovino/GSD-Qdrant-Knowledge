@@ -509,8 +509,18 @@ async function showStatus() {
     console.log('Collection:');
     console.log(`  Name       : ${config.COLLECTION_NAME}`);
     console.log(`  Points     : ${count.count || count.total || 0}`);
-    console.log(`  Vectors    : ${info?.config?.vector?.size || 'N/A'}`);
-    console.log(`  Distance   : ${(info?.config?.distance || 'N/A').toUpperCase()}`);
+
+    // Named vectors config
+    const vectorsConfig = info?.config?.params?.vectors;
+    if (vectorsConfig && typeof vectorsConfig === 'object') {
+      const vecName = config.VECTOR_NAME;
+      const vecConfig = vectorsConfig[vecName] || vectorsConfig[Object.keys(vectorsConfig)[0]];
+      if (vecConfig) {
+        console.log(`  Vectors    : ${vecConfig.size || 'N/A'}`);
+        console.log(`  Distance   : ${(vecConfig.distance || 'N/A').toUpperCase()}`);
+      }
+    }
+
     console.log(`  Shards     : ${info?.shards_count || info?.number_of_shards || 1}`);
 
     // Quantization
@@ -545,15 +555,16 @@ async function showStatus() {
 
     console.log(`\nServer:`);
     console.log(`  URL        : ${config.QDRANT_URL}`);
-    console.log(`  Collections: ${collections.length}`);
 
     if (collections.length > 0) {
-      console.log('\n  Collections:');
+      console.log(`\n  Collections (${collections.length}):`);
       for (const col of collections) {
         const name = col.name || col;
         const count = await sync.client.count(name).catch(() => ({ count: 0 }));
         console.log(`    ${name}: ${count.count || 0} points`);
       }
+    } else {
+      console.log(`\n  Collections (0)`);
     }
   } catch (err) {
     console.log(`\n❌ Server connection failed: ${err.message}`);
