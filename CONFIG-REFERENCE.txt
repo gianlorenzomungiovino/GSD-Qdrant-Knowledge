@@ -1,13 +1,13 @@
-GSD-Qdrant Knowledge — Variabili e Flag CLI (valori default)
+GSD-Qdrant Knowledge — Configuration Reference (Default Values)
 
 ================================================================
-FLAG CLI (metodo principale — nessun file necessario)
+CLI FLAGS (primary method — no file needed)
 ================================================================
 
 gsd-qdrant-knowledge setup --turbo-bits bits4 --quantization turbo
 
 ================================================================
-VARIABILI DEFAULT (per riferimento)
+DEFAULT VALUES (for reference)
 ================================================================
 
 QDRANT_URL            = http://localhost:6333
@@ -20,10 +20,10 @@ QDRANT_TURBO_BITS     = bits4
 QDRANT_TURBO_ALWAYS_RAM = true
 QDRANT_CHUNK_MAX      = 1500
 QDRANT_CHUNK_OVERLAP  = 200
-GSD_QDRANT_VERBOSE    = (disabilitato)
+GSD_QDRANT_VERBOSE    = (disabled)
 
 ================================================================
-FLAG CLI EQUIVALENTI
+CLI FLAGS ↔ VARIABLES
 ================================================================
 
 --qdrant-url            → QDRANT_URL
@@ -38,25 +38,25 @@ FLAG CLI EQUIVALENTI
 --verbose               → GSD_QDRANT_VERBOSE (1 = enabled)
 
 ================================================================
-TURBOQUANT — QUANDO USARE OGNI BITS
+TURBOQUANT — WHEN TO USE EACH BITS
 ================================================================
 
-bits4 (default, 8x compression)  → buon compromesso, recall 95.6%
-bits2 (16x compression)          → poco disco, recall leggermente inferiore
-bits1_5 (24x compression)        → space critico, recall più bassa
-bits1 (32x compression)          → compression massima, recall minima
-none                             → massima accuracy, massimo spazio
+bits4 (default, 8x compression)  → good balance, 95.6% recall
+bits2 (16x compression)          → low disk space, slightly lower recall
+bits1_5 (24x compression)        → space-critical, lower recall
+bits1 (32x compression)          → max compression, min recall
+none                             → max accuracy, max space
 
 ================================================================
-MCP SERVER (separato dal CLI)
+MCP SERVER (separate from CLI)
 ================================================================
 
-Il MCP server legge le variabili da .mcp.json → env:
+The MCP server reads variables from .mcp.json → env:
 
 "mcpServers": {
   "gsd-qdrant": {
     "command": "...",
-    "args": ["--project", "/percorso/progetto"],
+    "args": ["--project", "/path/to/project"],
     "env": {
       "QDRANT_URL": "http://localhost:6333",
       "COLLECTION_NAME": "gsd_memory",
@@ -64,3 +64,13 @@ Il MCP server legge le variabili da .mcp.json → env:
     }
   }
 }
+
+================================================================
+CONFIGURATION PRIORITY (CLI only)
+================================================================
+
+1. CLI flags (highest priority — no file needed)
+2. System environment variables (process.env)
+3. Hardcoded defaults (lowest priority)
+
+Note: .env files are NOT read by the CLI. No dotenv dependency.

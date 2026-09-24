@@ -110,60 +110,47 @@ Le variabili si configurano in **due posti diversi**, per due componenti diversi
 
 | Componente                        | Dove impostare                                    | Come                                                    |
 | --------------------------------- | ------------------------------------------------- | ------------------------------------------------------- |
-| **CLI** (`gsd-qdrant-knowledge`)  | Flag CLI, `.env`, o `process.env`                 | Vedi sotto                                              |
+| **CLI** (`gsd-qdrant-knowledge`)  | **Flag CLI** (metodo principale)                  | Vedi sotto                                              |
 | **MCP server** (`gsd-qdrant-mcp`) | `.mcp.json` → `env`                               | Aggiungi le variabili sotto `mcpServers.gsd-qdrant.env` |
 
-#### CLI: tre livelli di priorità
+#### CLI: flag da riga di comando (nessun file necessario)
 
-1. **Flag da riga di comando** (massima priorità, non richiedono file)
-2. **Variabili d'ambiente** (`process.env`)
-3. **Default** (valori hardcoded)
+I flag CLI sono il metodo principale — non richiedono file di configurazione.
 
-**Esempio con flag CLI — set up con TurboQuant a 2 bit:**
+**Esempio — set up con TurboQuant a 2 bit:**
 
 ```bash
-gsd-qdrant-knowledge setup --turbo-bits bits2 --quantization turbo
+gsd-qdrant-knowledge setup --turbo-bits bits2
 ```
 
-**Esempio con flag CLI — Qdrant su remoto:**
+**Esempio — Qdrant su remoto:**
 
 ```bash
 gsd-qdrant-knowledge setup --qdrant-url http://remote-server:6333
 ```
 
-**Esempio `.env` (per CLI, alternativa ai flag):**
+**Esempio — combinazione di flag:**
 
-```env
-QDRANT_URL=http://localhost:6333
-COLLECTION_NAME=gsd_memory
-VECTOR_NAME=bge-m3-1024
-QDRANT_TURBO_BITS=bits2
+```bash
+gsd-qdrant-knowledge setup --qdrant-url http://remoto:6333 --turbo-bits bits2 --verbose
 ```
 
-**Esempio nel `.mcp.json` (per MCP server):**
-
-```json
-"env": {
-  "QDRANT_URL": "http://localhost:6333",
-  "COLLECTION_NAME": "gsd_memory",
-  "VECTOR_NAME": "bge-m3-1024"
-}
-```
+> **Nota:** il CLI NON legge file `.env`. Non c'è dipendenza `dotenv`. Le uniche fonti di configurazione sono: flag CLI > variabili di sistema (`process.env`) > default.
 
 #### Flag CLI disponibili
 
-| Flag                  | Variabile                 | Default                 | Descrizione                                              |
-| --------------------- | ------------------------- | ----------------------- | -------------------------------------------------------- |
-| `--qdrant-url`        | `QDRANT_URL`              | `http://localhost:6333` | URL server Qdrant                                        |
-| `--collection`        | `COLLECTION_NAME`         | `gsd_memory`            | Nome collection                                          |
-| `--vector`            | `VECTOR_NAME`             | `bge-m3-1024`           | Nome vettore                                             |
-| `--turbo-bits`        | `QDRANT_TURBO_BITS`       | `bits4`                 | Bits TQ: `bits4`, `bits2`, `bits1_5`, `bits1`           |
-| `--quantization`      | `QDRANT_QUANTIZATION`     | `turbo`                 | `turbo` o `none`                                         |
-| `--embedding-model`   | `EMBEDDING_MODEL`         | `Xenova/bge-m3`         | Modello embedding                                        |
-| `--embedding-dimensions` | `EMBEDDING_DIMENSIONS`  | `1024`                  | Dimensione embedding                                     |
-| `--chunk-max`         | `QDRANT_CHUNK_MAX`        | `1500`                  | Max chars per chunk                                      |
-| `--chunk-overlap`     | `QDRANT_CHUNK_OVERLAP`    | `200`                   | Overlap tra chunk                                        |
-| `--verbose`           | `GSD_QDRANT_VERBOSE`      | (disabilitato)          | Log dettagliati                                          |
+| Flag                     | Variabile              | Default                 | Descrizione                                   |
+| ------------------------ | ---------------------- | ----------------------- | --------------------------------------------- |
+| `--qdrant-url`           | `QDRANT_URL`           | `http://localhost:6333` | URL server Qdrant                             |
+| `--collection`           | `COLLECTION_NAME`      | `gsd_memory`            | Nome collection                               |
+| `--vector`               | `VECTOR_NAME`          | `bge-m3-1024`           | Nome vettore                                  |
+| `--turbo-bits`           | `QDRANT_TURBO_BITS`    | `bits4`                 | Bits TQ: `bits4`, `bits2`, `bits1_5`, `bits1` |
+| `--quantization`         | `QDRANT_QUANTIZATION`  | `turbo`                 | `turbo` o `none`                              |
+| `--embedding-model`      | `EMBEDDING_MODEL`      | `Xenova/bge-m3`         | Modello embedding                             |
+| `--embedding-dimensions` | `EMBEDDING_DIMENSIONS` | `1024`                  | Dimensione embedding                          |
+| `--chunk-max`            | `QDRANT_CHUNK_MAX`     | `1500`                  | Max chars per chunk                           |
+| `--chunk-overlap`        | `QDRANT_CHUNK_OVERLAP` | `200`                   | Overlap tra chunk                             |
+| `--verbose`              | `GSD_QDRANT_VERBOSE`   | (disabilitato)          | Log dettagliati                               |
 
 ### TurboQuant (Qdrant 1.18+)
 
