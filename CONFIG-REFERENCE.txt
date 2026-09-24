@@ -49,11 +49,11 @@ These values are hardcoded in the codebase. The CLI flags --vector, --embedding-
 TURBOQUANT — WHEN TO USE EACH BITS
 ================================================================
 
+none                             → max accuracy, max space
 bits4 (default, 8x compression)  → good balance, 95.6% recall
 bits2 (16x compression)          → low disk space, slightly lower recall
 bits1_5 (24x compression)        → space-critical, lower recall
 bits1 (32x compression)          → max compression, min recall
-none                             → max accuracy, max space
 
 ================================================================
 MCP SERVER (separate from CLI)

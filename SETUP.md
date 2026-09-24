@@ -126,17 +126,18 @@ Questo scrive nel `.mcp.json`:
 
 #### Flag CLI
 
-| Flag                     | Default                 | Descrizione                                   |
-| ------------------------ | ----------------------- | --------------------------------------------- |
-| `--qdrant-url`           | `http://localhost:6333` | URL server Qdrant                             |
-| `--collection`           | `gsd_memory`            | Nome collection                               |
-| `--turbo-bits`           | `bits4`                 | Bits TQ: `bits4`, `bits2`, `bits1_5`, `bits1` |
-| `--quantization`         | `turbo`                 | `turbo` o `none`                              |
-| `--chunk-max`            | `1500`                  | Max chars per chunk                           |
-| `--chunk-overlap`        | `200`                   | Overlap tra chunk                             |
-| `--verbose`              | —                       | Log dettagliati                               |
+| Flag              | Default                 | Descrizione                                   |
+| ----------------- | ----------------------- | --------------------------------------------- |
+| `--qdrant-url`    | `http://localhost:6333` | URL server Qdrant                             |
+| `--collection`    | `gsd_memory`            | Nome collection                               |
+| `--turbo-bits`    | `bits4`                 | Bits TQ: `bits4`, `bits2`, `bits1_5`, `bits1` |
+| `--quantization`  | `turbo`                 | `turbo` o `none`                              |
+| `--chunk-max`     | `1500`                  | Max chars per chunk                           |
+| `--chunk-overlap` | `200`                   | Overlap tra chunk                             |
+| `--verbose`       | —                       | Log dettagliati                               |
 
 > **Valori fissi (non modificabili):**
+>
 > - Vettore: `bge-m3-1024` (1024 dimensioni)
 > - Modello embedding: `Xenova/bge-m3`
 > - Distanza: `Cosine`
@@ -145,9 +146,9 @@ Questo scrive nel `.mcp.json`:
 
 I flag `--qdrant-url` e `--collection` del `setup` determinano i valori che il MCP server userà per connettersi a Qdrant:
 
-| Flag CLI | Variabile MCP | Dove si vede |
-|----------|---------------|--------------|
-| `--qdrant-url` | `QDRANT_URL` | `.mcp.json` → `mcpServers.gsd-qdrant.env.QDRANT_URL` |
+| Flag CLI       | Variabile MCP     | Dove si vede                                              |
+| -------------- | ----------------- | --------------------------------------------------------- |
+| `--qdrant-url` | `QDRANT_URL`      | `.mcp.json` → `mcpServers.gsd-qdrant.env.QDRANT_URL`      |
 | `--collection` | `COLLECTION_NAME` | `.mcp.json` → `mcpServers.gsd-qdrant.env.COLLECTION_NAME` |
 
 **Esempio:**

@@ -11,6 +11,7 @@
 
 const { spawnSync } = require('child_process');
 const http = require('http');
+const readline = require('readline');
 const fs = require('fs');
 const { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, unlinkSync } = fs;
 const { join, dirname, basename, relative, resolve } = require('path');
@@ -390,14 +391,34 @@ function migrateProject() {
 // ─── Uninstall command ───────────────────────────────────────────────
 
 async function uninstallProjectArtifacts() {
-  // Step 1: Clean up Qdrant collection
-  const config = parseCliConfigFlags({});
+  // Step 1: Clean up Qdrant collection — read collection name from existing .mcp.json
+  const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
+  let collectionName = null;
+
+  if (existsSync(mcpJsonPath)) {
+    const mcpConfig = readJsonFile(mcpJsonPath, null);
+    collectionName = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.COLLECTION_NAME || null;
+  }
+
+  // Override with CLI flag if provided
+  if (!collectionName) {
+    const { args } = parseArgs(process.argv);
+    const cliConfig = parseCliConfigFlags(args);
+    if (cliConfig.COLLECTION_NAME !== 'gsd_memory') {
+      collectionName = cliConfig.COLLECTION_NAME;
+    }
+  }
+
+  if (!collectionName) {
+    console.log('❌ COLLECTION_NAME not found in .mcp.json. Run setup first.');
+    return;
+  }
+
   try {
     const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
     if (templatePath) {
       const { GSDKnowledgeSync } = require(templatePath);
-      const sync = new GSDKnowledgeSync();
-      sync.client = new (require('@qdrant/js-client-rest').QdrantClient)({ url: config.QDRANT_URL });
+      const sync = new GSDKnowledgeSync({ COLLECTION_NAME: collectionName });
       const deleted = await sync.deleteAllProjectPoints();
       if (deleted > 0) {
         console.log(`🧹 Qdrant: Deleted ${deleted} point(s) for project '${sync.projectName}'`);
@@ -486,8 +507,16 @@ async function removeFromGitignore(projectRoot, entry) {
 async function showStatus() {
   console.log('🔍 GSD-Qdrant — Status\n');
 
-  const { args } = parseArgs(process.argv);
-  const config = parseCliConfigFlags(args);
+  // Read collection name from .mcp.json
+  const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
+  let collectionName = null;
+  let qdrantUrl = 'http://localhost:6333';
+
+  if (existsSync(mcpJsonPath)) {
+    const mcpConfig = readJsonFile(mcpJsonPath, null);
+    collectionName = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.COLLECTION_NAME || null;
+    qdrantUrl = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.QDRANT_URL || qdrantUrl;
+  }
 
   const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
   if (!templatePath) {
@@ -496,53 +525,56 @@ async function showStatus() {
   }
 
   const { GSDKnowledgeSync } = require(templatePath);
-  const sync = new GSDKnowledgeSync(config);
+  const sync = new GSDKnowledgeSync({ QDRANT_URL: qdrantUrl });
 
-  // ── Collection status ──
-  try {
-    const count = await sync.client.count(config.COLLECTION_NAME);
-    const info = await sync.client.getCollection(config.COLLECTION_NAME);
+  // ── Collection status (project-specific) ──
+  if (collectionName) {
+    try {
+      const count = await sync.client.count(collectionName);
+      const info = await sync.client.getCollection(collectionName);
 
-    console.log('Collection:');
-    console.log(`  Name       : ${config.COLLECTION_NAME}`);
-    console.log(`  Points     : ${count.count || count.total || 0}`);
+      console.log('Collection:');
+      console.log(`  Name       : ${collectionName}`);
+      console.log(`  Points     : ${count.count || count.total || 0}`);
 
-    // Named vectors config
-    const vectorsConfig = info?.config?.params?.vectors;
-    if (vectorsConfig && typeof vectorsConfig === 'object') {
-      const vecName = config.VECTOR_NAME;
-      const vecConfig = vectorsConfig[vecName] || vectorsConfig[Object.keys(vectorsConfig)[0]];
-      if (vecConfig) {
-        console.log(`  Vectors    : ${vecConfig.size || 'N/A'}`);
-        console.log(`  Distance   : ${(vecConfig.distance || 'N/A').toUpperCase()}`);
+      // Named vectors config
+      const vectorsConfig = info?.config?.params?.vectors;
+      if (vectorsConfig && typeof vectorsConfig === 'object') {
+        const vecConfig = vectorsConfig[Object.keys(vectorsConfig)[0]];
+        if (vecConfig) {
+          console.log(`  Vectors    : ${vecConfig.size || 'N/A'}`);
+          console.log(`  Distance   : ${(vecConfig.distance || 'N/A').toUpperCase()}`);
+        }
       }
-    }
 
-    console.log(`  Shards     : ${info?.shards_count || info?.number_of_shards || 1}`);
+      console.log(`  Shards     : ${info?.shards_count || info?.number_of_shards || 1}`);
 
-    // Quantization
-    const quantConfig = info?.config?.quantization_config;
-    if (quantConfig?.turbo) {
-      const compMap = { bits4: '8x', bits2: '16x', bits1_5: '24x', bits1: '32x' };
-      const comp = compMap[quantConfig.turbo.bits] || 'N/A';
-      console.log(`  Quantization: Turbo (${quantConfig.turbo.bits}, ${comp})`);
-    } else if (quantConfig?.scalar) {
-      console.log(`  Quantization: Scalar (${quantConfig.scalar.type || 'unknown'})`);
-    } else {
-      console.log(`  Quantization: none`);
-    }
-
-    // Segments
-    const segments = info?.segments || {};
-    const segmentEntries = Object.entries(segments);
-    if (segmentEntries.length > 0) {
-      console.log('\n  Segments:');
-      for (const [type, seg] of segmentEntries) {
-        console.log(`    ${type}: ${seg.vector_data?.points_count || 0} points`);
+      // Quantization
+      const quantConfig = info?.config?.quantization_config;
+      if (quantConfig?.turbo) {
+        const compMap = { bits4: '8x', bits2: '16x', bits1_5: '24x', bits1: '32x' };
+        const comp = compMap[quantConfig.turbo.bits] || 'N/A';
+        console.log(`  Quantization: Turbo (${quantConfig.turbo.bits}, ${comp})`);
+      } else if (quantConfig?.scalar) {
+        console.log(`  Quantization: Scalar (${quantConfig.scalar.type || 'unknown'})`);
+      } else {
+        console.log(`  Quantization: none`);
       }
+
+      // Segments
+      const segments = info?.segments || {};
+      const segmentEntries = Object.entries(segments);
+      if (segmentEntries.length > 0) {
+        console.log('\n  Segments:');
+        for (const [type, seg] of segmentEntries) {
+          console.log(`    ${type}: ${seg.vector_data?.points_count || 0} points`);
+        }
+      }
+    } catch (err) {
+      console.log(`❌ Collection not found or error: ${err.message}`);
     }
-  } catch (err) {
-    console.log(`❌ Collection not found or error: ${err.message}`);
+  } else {
+    console.log('No project setup found. Run `gsd-qdrant-knowledge setup` to initialize.');
   }
 
   // ── Server status ──
@@ -551,7 +583,7 @@ async function showStatus() {
     const collections = allCollections?.collections || [];
 
     console.log(`\nServer:`);
-    console.log(`  URL        : ${config.QDRANT_URL}`);
+    console.log(`  URL        : ${qdrantUrl}`);
 
     if (collections.length > 0) {
       console.log(`\n  Collections (${collections.length}):`);
@@ -568,24 +600,20 @@ async function showStatus() {
   }
 
   // ── MCP config ──
-  const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
-  if (existsSync(mcpJsonPath)) {
-    const mcpConfig = readJsonFile(mcpJsonPath, null);
-    const serverConfig = mcpConfig?.mcpServers?.['gsd-qdrant'];
-    if (serverConfig) {
-      console.log(`\nMCP Server: configured`);
-    } else {
-      console.log(`\nMCP Server: not configured`);
-    }
+  const hasMcpServer = collectionName !== null;
+  if (hasMcpServer) {
+    console.log(`\nMCP Server: configured`);
   } else {
-    console.log(`\nMCP Server: .mcp.json not found`);
+    console.log(`\nMCP Server: not configured`);
   }
 }
 
 async function deleteCollection(collectionName) {
+  // Read config first
   const { args } = parseArgs(process.argv);
   const config = parseCliConfigFlags(args);
 
+  // Verify collection exists
   const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
   if (!templatePath) {
     console.log('❌ Template not found');
@@ -594,6 +622,37 @@ async function deleteCollection(collectionName) {
 
   const { GSDKnowledgeSync } = require(templatePath);
   const sync = new GSDKnowledgeSync(config);
+
+  let collectionExists = false;
+  try {
+    const collections = await sync.client.getCollections();
+    collectionExists = collections?.collections?.some(c => c.name === collectionName) || false;
+  } catch (err) {
+    console.log(`❌ Cannot verify collection: ${err.message}`);
+    return;
+  }
+
+  if (!collectionExists) {
+    console.log(`❌ Collection '${collectionName}' does not exist.`);
+    return;
+  }
+
+  // Irreversible action — require explicit confirmation
+  console.log(`\n⚠️  WARNING: This will permanently delete the collection '${collectionName}'.`);
+  console.log(`    All ${collectionName} data will be lost. This action cannot be undone.\n`);
+
+  const answer = await new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    rl.question('  Type "yes" to confirm: ', (response) => {
+      rl.close();
+      resolve(response.trim().toLowerCase());
+    });
+  });
+
+  if (answer !== 'yes') {
+    console.log('❌ Delete cancelled.');
+    return;
+  }
 
   try {
     await sync.client.deleteCollection(collectionName);

@@ -198,7 +198,7 @@ class GSDKnowledgeSync {
   }
 
   async syncToGsdMemory() {
-    console.log('📦 Syncing to unified gsd_memory collection...');
+    console.log(`📦 Syncing to unified ${this.collectionName} collection...`);
     const gsdDir = join(PROJECT_ROOT, '.gsd');
     const hasGsdDir = existsSync(gsdDir);
 
