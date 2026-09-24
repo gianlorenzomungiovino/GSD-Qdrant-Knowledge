@@ -66,6 +66,19 @@ The MCP server reads variables from .mcp.json → env:
 }
 
 ================================================================
+CLI COMMANDS
+================================================================
+
+setup [flags]       : Setup project + initial indexing
+sync [flags]        : Recalculate and resync files
+context <query>     : Search knowledge
+status              : View collection, server, MCP status
+delete <name>       : Delete a collection
+migrate             : Migrate from old installation
+uninstall           : Remove project artifacts
+--version           : Show version
+
+================================================================
 CONFIGURATION PRIORITY (CLI only)
 ================================================================
 

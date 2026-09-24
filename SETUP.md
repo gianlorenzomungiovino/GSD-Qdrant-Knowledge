@@ -108,10 +108,10 @@ Le variabili si configurano in **due posti diversi**, per due componenti diversi
 
 ### Dove impostare le variabili
 
-| Componente                        | Dove impostare                                    | Come                                                    |
-| --------------------------------- | ------------------------------------------------- | ------------------------------------------------------- |
-| **CLI** (`gsd-qdrant-knowledge`)  | **Flag CLI** (metodo principale)                  | Vedi sotto                                              |
-| **MCP server** (`gsd-qdrant-mcp`) | `.mcp.json` → `env`                               | Aggiungi le variabili sotto `mcpServers.gsd-qdrant.env` |
+| Componente                        | Dove impostare                   | Come                                                    |
+| --------------------------------- | -------------------------------- | ------------------------------------------------------- |
+| **CLI** (`gsd-qdrant-knowledge`)  | **Flag CLI** (metodo principale) | Vedi sotto                                              |
+| **MCP server** (`gsd-qdrant-mcp`) | `.mcp.json` → `env`              | Aggiungi le variabili sotto `mcpServers.gsd-qdrant.env` |
 
 #### CLI: flag da riga di comando (nessun file necessario)
 
@@ -151,6 +151,46 @@ gsd-qdrant-knowledge setup --qdrant-url http://remoto:6333 --turbo-bits bits2 --
 | `--chunk-max`            | `QDRANT_CHUNK_MAX`     | `1500`                  | Max chars per chunk                           |
 | `--chunk-overlap`        | `QDRANT_CHUNK_OVERLAP` | `200`                   | Overlap tra chunk                             |
 | `--verbose`              | `GSD_QDRANT_VERBOSE`   | (disabilitato)          | Log dettagliati                               |
+
+#### Comandi CLI
+
+| Comando | Descrizione |
+|---------|-------------|
+| `gsd-qdrant-knowledge setup [flags]` | Setup progetto + indicizzazione iniziale |
+| `gsd-qdrant-knowledge sync [flags]` | Ricalcola e sincronizza i file |
+| `gsd-qdrant-knowledge context <query>` | Cerca nella knowledge |
+| `gsd-qdrant-knowledge status` | Stato collection, server, MCP server |
+| `gsd-qdrant-knowledge delete <nome>` | Elimina una collection |
+| `gsd-qdrant-knowledge migrate` | Migra da vecchia installazione |
+| `gsd-qdrant-knowledge uninstall` | Rimuove artifact dal progetto |
+| `gsd-qdrant-knowledge --version` | Mostra versione |
+
+**Esempio `status`:**
+
+```bash
+gsd-qdrant-knowledge status
+
+🔍 GSD-Qdrant — Status
+
+Collection:
+  Name       : gsd_memory
+  Points     : 224
+  Shards     : 1
+  Quantization: Turbo (bits2, 16x)
+
+Server:
+  URL        : http://localhost:6333
+  Collections: 1
+    gsd_memory: 224 points
+
+MCP Server: configured
+```
+
+**Esempio `delete`:**
+
+```bash
+gsd-qdrant-knowledge delete old_collection
+```
 
 ### TurboQuant (Qdrant 1.18+)
 
