@@ -26,16 +26,24 @@ GSD_QDRANT_VERBOSE    = (disabled)
 CLI FLAGS ↔ VARIABLES
 ================================================================
 
---qdrant-url            → QDRANT_URL
---collection            → COLLECTION_NAME
---vector                → VECTOR_NAME
---embedding-model       → EMBEDDING_MODEL
---embedding-dimensions  → EMBEDDING_DIMENSIONS
+--qdrant-url            → QDRANT_URL (also written to .mcp.json env)
+--collection            → COLLECTION_NAME (also written to .mcp.json env)
 --quantization          → QDRANT_QUANTIZATION (turbo | none)
 --turbo-bits            → QDRANT_TURBO_BITS (bits4 | bits2 | bits1_5 | bits1)
 --chunk-max             → QDRANT_CHUNK_MAX
 --chunk-overlap         → QDRANT_CHUNK_OVERLAP
 --verbose               → GSD_QDRANT_VERBOSE (1 = enabled)
+
+================================================================
+ARCHITECTURE-FIXED VALUES (not configurable)
+================================================================
+
+VECTOR_NAME           = bge-m3-1024
+EMBEDDING_MODEL       = Xenova/bge-m3
+EMBEDDING_DIMENSIONS  = 1024
+DISTANCE              = Cosine
+
+These values are hardcoded in the codebase. The CLI flags --vector, --embedding-model, and --embedding-dimensions have been removed.
 
 ================================================================
 TURBOQUANT — WHEN TO USE EACH BITS

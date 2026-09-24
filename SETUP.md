@@ -108,10 +108,20 @@ gsd-qdrant-knowledge setup --turbo-bits bits2
 gsd-qdrant-knowledge setup --qdrant-url http://remote-server:6333
 ```
 
-**Esempio — combinazione di flag:**
+**Esempio — Qdrant remoto + collection personalizzata:**
 
 ```bash
-gsd-qdrant-knowledge setup --qdrant-url http://remoto:6333 --turbo-bits bits2 --verbose
+gsd-qdrant-knowledge setup --qdrant-url http://remoto:6333 --collection my_project
+```
+
+Questo scrive nel `.mcp.json`:
+
+```json
+"env": {
+  "QDRANT_URL": "http://remoto:6333",
+  "COLLECTION_NAME": "my_project",
+  "VECTOR_NAME": "bge-m3-1024"
+}
 ```
 
 #### Flag CLI
@@ -120,27 +130,59 @@ gsd-qdrant-knowledge setup --qdrant-url http://remoto:6333 --turbo-bits bits2 --
 | ------------------------ | ----------------------- | --------------------------------------------- |
 | `--qdrant-url`           | `http://localhost:6333` | URL server Qdrant                             |
 | `--collection`           | `gsd_memory`            | Nome collection                               |
-| `--vector`               | `bge-m3-1024`           | Nome vettore                                  |
 | `--turbo-bits`           | `bits4`                 | Bits TQ: `bits4`, `bits2`, `bits1_5`, `bits1` |
 | `--quantization`         | `turbo`                 | `turbo` o `none`                              |
-| `--embedding-model`      | `Xenova/bge-m3`         | Modello embedding                             |
-| `--embedding-dimensions` | `1024`                  | Dimensione embedding                          |
 | `--chunk-max`            | `1500`                  | Max chars per chunk                           |
 | `--chunk-overlap`        | `200`                   | Overlap tra chunk                             |
 | `--verbose`              | —                       | Log dettagliati                               |
 
+> **Valori fissi (non modificabili):**
+> - Vettore: `bge-m3-1024` (1024 dimensioni)
+> - Modello embedding: `Xenova/bge-m3`
+> - Distanza: `Cosine`
+
+### Relazione CLI → MCP Server
+
+I flag `--qdrant-url` e `--collection` del `setup` determinano i valori che il MCP server userà per connettersi a Qdrant:
+
+| Flag CLI | Variabile MCP | Dove si vede |
+|----------|---------------|--------------|
+| `--qdrant-url` | `QDRANT_URL` | `.mcp.json` → `mcpServers.gsd-qdrant.env.QDRANT_URL` |
+| `--collection` | `COLLECTION_NAME` | `.mcp.json` → `mcpServers.gsd-qdrant.env.COLLECTION_NAME` |
+
+**Esempio:**
+
+```bash
+# Setup con Qdrant remoto e collection personalizzata
+gsd-qdrant-knowledge setup --qdrant-url http://remoto:6333 --collection my_project
+```
+
+Questo crea nel `.mcp.json`:
+
+```json
+"env": {
+  "QDRANT_URL": "http://remoto:6333",
+  "COLLECTION_NAME": "my_project",
+  "VECTOR_NAME": "bge-m3-1024"
+}
+```
+
+L'agente (Claude Code, Cursor, ecc.) usa queste variabili per connettersi a Qdrant tramite il MCP server.
+
+**Se non specifichi flag:** il setup usa i default `http://localhost:6333` e `gsd_memory`, che vengono scritti nel `.mcp.json` `env`.
+
 #### Comandi CLI
 
-| Comando | Descrizione |
-|---------|-------------|
-| `gsd-qdrant-knowledge setup [flags]` | Setup progetto + indicizzazione iniziale |
-| `gsd-qdrant-knowledge sync [flags]` | Ricalcola e sincronizza i file |
-| `gsd-qdrant-knowledge context <query>` | Cerca nella knowledge |
-| `gsd-qdrant-knowledge status` | Stato collection, server, MCP server |
-| `gsd-qdrant-knowledge delete <nome>` | Elimina una collection |
-| `gsd-qdrant-knowledge migrate` | Migra da vecchia installazione |
-| `gsd-qdrant-knowledge uninstall` | Rimuove artifact dal progetto |
-| `gsd-qdrant-knowledge --version` | Mostra versione |
+| Comando                                | Descrizione                              |
+| -------------------------------------- | ---------------------------------------- |
+| `gsd-qdrant-knowledge setup [flags]`   | Setup progetto + indicizzazione iniziale |
+| `gsd-qdrant-knowledge sync [flags]`    | Ricalcola e sincronizza i file           |
+| `gsd-qdrant-knowledge context <query>` | Cerca nella knowledge                    |
+| `gsd-qdrant-knowledge status`          | Stato collection, server, MCP server     |
+| `gsd-qdrant-knowledge delete <nome>`   | Elimina una collection                   |
+| `gsd-qdrant-knowledge migrate`         | Migra da vecchia installazione           |
+| `gsd-qdrant-knowledge uninstall`       | Rimuove artifact dal progetto            |
+| `gsd-qdrant-knowledge --version`       | Mostra versione                          |
 
 **Esempio `status`:**
 

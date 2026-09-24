@@ -65,9 +65,6 @@ class GSDKnowledgeSync {
     const cfg = {
       QDRANT_URL: options.QDRANT_URL || QDRANT_URL,
       COLLECTION_NAME: options.COLLECTION_NAME || process.env.COLLECTION_NAME || 'gsd_memory',
-      VECTOR_NAME: options.VECTOR_NAME || process.env.VECTOR_NAME || 'bge-m3-1024',
-      EMBEDDING_MODEL: options.EMBEDDING_MODEL || process.env.EMBEDDING_MODEL || 'Xenova/bge-m3',
-      EMBEDDING_DIMENSIONS: options.EMBEDDING_DIMENSIONS || process.env.EMBEDDING_DIMENSIONS || '1024',
       QDRANT_QUANTIZATION: options.QDRANT_QUANTIZATION !== undefined ? options.QDRANT_QUANTIZATION : (process.env.QDRANT_QUANTIZATION || 'turbo'),
       QDRANT_TURBO_BITS: options.QDRANT_TURBO_BITS || process.env.QDRANT_TURBO_BITS || 'bits4',
       QDRANT_CHUNK_MAX: options.QDRANT_CHUNK_MAX || process.env.QDRANT_CHUNK_MAX || '1500',
@@ -77,9 +74,10 @@ class GSDKnowledgeSync {
     this.client = new QdrantClient({ url: cfg.QDRANT_URL });
     this.projectName = basename(PROJECT_ROOT);
     this.collectionName = cfg.COLLECTION_NAME;
-    this.vectorName = cfg.VECTOR_NAME;
-    this.embeddingDimensions = parseInt(cfg.EMBEDDING_DIMENSIONS, 10);
-    this.embeddingModel = cfg.EMBEDDING_MODEL;
+    // Architecture-fixed values — not configurable
+    this.vectorName = 'bge-m3-1024';
+    this.embeddingDimensions = 1024;
+    this.embeddingModel = 'Xenova/bge-m3';
 
     // TurboQuant configuration (Qdrant 1.18+)
     this.quantizationEnabled = cfg.QDRANT_QUANTIZATION !== 'none';
