@@ -90,6 +90,8 @@ Dovresti vedere il server `gsd-qdrant` con command, args e env configurati.
 
 ## 5. Variabili ambiente
 
+Le variabili si configurano in **due posti diversi**, per due componenti diversi:
+
 | Variabile                 | Default                 | Descrizione                                                                               |
 | ------------------------- | ----------------------- | ----------------------------------------------------------------------------------------- |
 | `QDRANT_URL`              | `http://localhost:6333` | URL del server Qdrant                                                                     |
@@ -100,6 +102,32 @@ Dovresti vedere il server `gsd-qdrant` con command, args e env configurati.
 | `QDRANT_QUANTIZATION`     | `turbo`                 | Tipo di quantizzazione: `turbo` (default), `none` (disabilita)                            |
 | `QDRANT_TURBO_BITS`       | `bits4`                 | Profondità encoding: `bits4` (8x, default), `bits2` (16x), `bits1_5` (24x), `bits1` (32x) |
 | `QDRANT_TURBO_ALWAYS_RAM` | `true`                  | Mantieni vettori quantizzati in RAM (default: true)                                       |
+| `QDRANT_CHUNK_MAX`        | `1500`                  | Dimensione massima chunk per files di codice (chars)                                      |
+| `QDRANT_CHUNK_OVERLAP`    | `200`                   | Overlap tra chunk adiacenti (chars)                                                       |
+| `GSD_QDRANT_VERBOSE`      | (disabilitato)          | Log dettagliati (`1`)                                                                     |
+
+### Dove impostare le variabili
+
+| Componente | Dove impostare | Come |
+|------------|----------------|------|
+| **CLI** (`gsd-qdrant-knowledge`) | `.env` nella root del progetto | Crea un file `.env` con `KEY=VALUE` |
+| **MCP server** (`gsd-qdrant-mcp`) | `.mcp.json` → `env` | Aggiungi le variabili sotto `mcpServers.gsd-qdrant.env` |
+
+**Esempio `.env` (per CLI):**
+```env
+QDRANT_URL=http://localhost:6333
+COLLECTION_NAME=gsd_memory
+VECTOR_NAME=bge-m3-1024
+```
+
+**Esempio nel `.mcp.json` (per MCP server):**
+```json
+"env": {
+  "QDRANT_URL": "http://localhost:6333",
+  "COLLECTION_NAME": "gsd_memory",
+  "VECTOR_NAME": "bge-m3-1024"
+}
+```
 
 ### TurboQuant (Qdrant 1.18+)
 
