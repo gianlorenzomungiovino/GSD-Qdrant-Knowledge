@@ -345,6 +345,8 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
     const { GSDKnowledgeSync, setupShutdownHandler } = require(templatePath);
     const { args } = parseArgs(process.argv);
     const config = parseCliConfigFlags(args);
+    const compMap = { bits4: '8x', bits2: '16x', bits1_5: '24x', bits1: '32x' };
+    const comp = compMap[config.QDRANT_TURBO_BITS] || 'N/A';
     const sync = new GSDKnowledgeSync(config);
     // Override project root if --project was passed
     if (process.argv.includes('--project')) {
@@ -355,7 +357,11 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
     setupShutdownHandler();
     const summary = await sync.syncToGsdMemory();
     console.log(`✅ Initial sync complete! Indexed: ${summary.total}`);
-    console.log('\n✅ Setup complete. Use `gsd-qdrant-knowledge context <query>` to search.');
+    console.log(`\n✅ Setup complete.`);
+    console.log(`   Collection : ${config.COLLECTION_NAME}`);
+    console.log(`   Quantization: ${config.QDRANT_QUANTIZATION === 'none' ? 'none' : `${config.QDRANT_TURBO_BITS} (${comp} compression)`}`);
+    console.log(`   Use \`gsd-qdrant-knowledge status\` to view full configuration.`);
+    console.log(`   Use \`gsd-qdrant-knowledge context <query>\` to search.`);
   } catch (syncErr) {
     console.error('\n❌ Initial sync failed.');
     console.error('   Error:', syncErr.message);
@@ -481,6 +487,89 @@ async function removeFromGitignore(projectRoot, entry) {
   if (next !== content) {
     await fs.promises.writeFile(gitignorePath, next, 'utf8');
     console.log(`🧹 Removed '${entry}' from .gitignore`);
+  }
+}
+
+// ─── Status command ────────────────────────────────────────────────
+
+async function showStatus() {
+  console.log('🔍 GSD-Qdrant — Status\n');
+
+  // 1. CLI configuration
+  const { args } = parseArgs(process.argv);
+  const config = parseCliConfigFlags(args);
+
+  console.log('CLI Configuration:');
+  console.log(`  QDRANT_URL            = ${config.QDRANT_URL}`);
+  console.log(`  COLLECTION_NAME       = ${config.COLLECTION_NAME}`);
+  console.log(`  VECTOR_NAME           = ${config.VECTOR_NAME}`);
+  console.log(`  EMBEDDING_MODEL       = ${config.EMBEDDING_MODEL}`);
+  console.log(`  EMBEDDING_DIMENSIONS  = ${config.EMBEDDING_DIMENSIONS}`);
+  console.log(`  QDRANT_QUANTIZATION   = ${config.QDRANT_QUANTIZATION}`);
+  console.log(`  QDRANT_TURBO_BITS     = ${config.QDRANT_TURBO_BITS}`);
+  console.log(`  QDRANT_CHUNK_MAX      = ${config.QDRANT_CHUNK_MAX}`);
+  console.log(`  QDRANT_CHUNK_OVERLAP  = ${config.QDRANT_CHUNK_OVERLAP}`);
+  console.log(`  GSD_QDRANT_VERBOSE    = ${config.GSD_QDRANT_VERBOSE || '(disabled)'}`);
+  console.log();
+
+  // Compression info
+  const compMap = { bits4: '8x', bits2: '16x', bits1_5: '24x', bits1: '32x' };
+  const comp = compMap[config.QDRANT_TURBO_BITS] || 'N/A';
+  console.log(`  → TurboQuant: ${config.QDRANT_QUANTIZATION === 'none' ? 'disabled' : `${config.QDRANT_TURBO_BITS} (${comp} compression)`}`);
+  console.log();
+
+  // 2. MCP server configuration
+  const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
+  if (existsSync(mcpJsonPath)) {
+    const mcpConfig = readJsonFile(mcpJsonPath, null);
+    const serverConfig = mcpConfig?.mcpServers?.['gsd-qdrant'];
+    if (serverConfig) {
+      console.log('MCP Server Configuration:');
+      console.log(`  Command  : ${serverConfig.command}`);
+      console.log(`  Args     : ${serverConfig.args?.join(' ')}`);
+      if (serverConfig.env) {
+        console.log('  Env:');
+        for (const [key, value] of Object.entries(serverConfig.env)) {
+          console.log(`    ${key} = ${value}`);
+        }
+      }
+      console.log();
+    } else {
+      console.log('MCP Server: not configured in .mcp.json');
+      console.log();
+    }
+  } else {
+    console.log('MCP Server: .mcp.json not found');
+    console.log();
+  }
+
+  // 3. Collection status
+  try {
+    const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
+    if (templatePath) {
+      const { GSDKnowledgeSync } = require(templatePath);
+      const sync = new GSDKnowledgeSync(config);
+      const count = await sync.client.count(config.COLLECTION_NAME);
+      console.log(`Collection: ${config.COLLECTION_NAME}`);
+      console.log(`  Points   : ${count.count || count.total || 0}`);
+
+      // Check quantization config
+      try {
+        const info = await sync.client.getCollection(config.COLLECTION_NAME);
+        const quantConfig = info?.config?.quantization_config;
+        if (quantConfig?.turbo) {
+          console.log(`  Quantization: Turbo (${quantConfig.turbo.bits})`);
+        } else {
+          console.log(`  Quantization: none`);
+        }
+      } catch (_) {
+        // Collection doesn't exist or can't be read
+      }
+      console.log();
+    }
+  } catch (err) {
+    console.log(`Collection: unable to read (Qdrant connection issue: ${err.message})`);
+    console.log();
   }
 }
 
@@ -725,6 +814,11 @@ async function main() {
 
   if (command === 'context') {
     await runContext(positional[1] || '');
+    return;
+  }
+
+  if (command === 'status') {
+    await showStatus();
     return;
   }
 
