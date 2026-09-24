@@ -495,11 +495,11 @@ async function removeFromGitignore(projectRoot, entry) {
 async function showStatus() {
   console.log('🔍 GSD-Qdrant — Status\n');
 
-  // 1. CLI configuration
+  // 1. CLI configuration (current invocation)
   const { args } = parseArgs(process.argv);
   const config = parseCliConfigFlags(args);
 
-  console.log('CLI Configuration:');
+  console.log('CLI Configuration (current invocation):');
   console.log(`  QDRANT_URL            = ${config.QDRANT_URL}`);
   console.log(`  COLLECTION_NAME       = ${config.COLLECTION_NAME}`);
   console.log(`  VECTOR_NAME           = ${config.VECTOR_NAME}`);
