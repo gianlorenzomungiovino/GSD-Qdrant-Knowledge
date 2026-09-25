@@ -86,6 +86,161 @@ class GSDKnowledgeSync {
     this.pipeline = null;
   }
 
+  /**
+   * Chunk markdown files by heading hierarchy.
+   * Best practices for .md embedding: 5000-8000 chars per chunk, 300-500 overlap.
+   * Splits at heading boundaries (# ## ###) to preserve semantic structure.
+   */
+  chunkMarkdownContent(content, maxChars = 6000, overlapChars = 400) {
+    const chunks = [];
+    const lines = content.split('\n');
+    
+    // Find heading positions (lines starting with #)
+    const headingPositions = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^#{1,6}\s+/.test(line.trim())) {
+        headingPositions.push({ lineIndex: i, charPos: this.charPositionAtLine(lines, i), text: line.trim() });
+      }
+    }
+
+    // Small files: no need to split
+    if (content.length <= maxChars) {
+      return [{ content, startLine: 1, endLine: this.countLines(content), fullContent: true }];
+    }
+
+    // Build chunks by splitting at heading boundaries
+    let pos = 0;
+    let chunkIdx = 0;
+    
+    while (pos < content.length) {
+      const remaining = content.slice(pos);
+      
+      if (remaining.length <= maxChars) {
+        // Last chunk — take everything left
+        chunks.push({ 
+          content: remaining, 
+          startLine: this.lineNumberAtChar(content, pos),
+          endLine: this.countLines(remaining),
+          fullContent: false 
+        });
+        break;
+      }
+
+      // Try to find a heading boundary within the next maxChars range.
+      // Look for headings between 40% and 85% of current chunk size.
+      const searchStart = Math.floor(pos + maxChars * 0.4);
+      const searchEnd = Math.min(pos + Math.floor(maxChars * 0.85), content.length - overlapChars);
+
+      let bestHeadingIdx = null;
+      let bestHeadingDist = Infinity;
+      
+      for (const hp of headingPositions) {
+        if (hp.charPos < searchStart || hp.charPos > searchEnd) continue;
+        
+        // Prefer headings that are close to the middle of our range
+        const midPoint = Math.floor((searchStart + searchEnd) / 2);
+        const distFromMid = Math.abs(hp.charPos - midPoint);
+        
+        if (distFromMid < bestHeadingDist) {
+          bestHeadingIdx = hp;
+          bestHeadingDist = distFromMid;
+        }
+      }
+
+      let splitAt;
+      
+      if (bestHeadingIdx !== null) {
+        // Use the heading — but include a few lines before it for context
+        const ctxLinesBefore = Math.min(3, bestHeadingIdx.lineIndex);
+        splitAt = this.charPositionAtLine(lines, bestHeadingIdx.lineIndex - ctxLinesBefore);
+      } else {
+        // No heading found in range — hard cut at maxChars * 0.85 to leave room for overlap
+        splitAt = pos + Math.floor(maxChars * 0.85);
+        
+        // Try to break at a newline near the cut point
+        const afterCut = content.slice(splitAt, splitAt + 100);
+        const newLineIdx = afterCut.indexOf('\n');
+        if (newLineIdx > 0 && newLineIdx < 50) {
+          splitAt += newLineIdx;
+        } else {
+          const prevNewline = content.lastIndexOf('\n', splitAt - 1);
+          if (prevNewline > pos + maxChars * 0.5) {
+            splitAt = prevNewline;
+          }
+        }
+      }
+
+      chunks.push({ 
+        content: content.slice(pos, splitAt), 
+        startLine: this.lineNumberAtChar(content, pos),
+        endLine: this.lineNumberAtChar(content, splitAt),
+        fullContent: false 
+      });
+      
+      // Move position forward with overlap
+      pos = splitAt - overlapChars;
+      if (pos < splitAt - maxChars) pos = splitAt - maxChars; // Ensure forward progress
+      chunkIdx++;
+    }
+
+    return chunks;
+  }
+
+  /** Build embedding text for a markdown chunk */
+  buildChunkedDocText(relPath, fullContent, payload) {
+    return [
+      `project:${this.projectName}`,
+      `path:${relPath}`,
+      `title:${payload.title || 'Unknown'}`,
+      `chunk:${payload.chunkIndex + 1}/${payload.totalChunks}`,
+      // File-level metadata for context
+      payload.section ? `section: ${payload.section}` : null,
+      // The chunk content itself
+      payload.content,
+    ].filter(Boolean).join('\n');
+  }
+
+  /** Build payload for a markdown chunk */
+  async buildChunkedDocPayload(filePath, fullContent, relPath, docIndex, chunkIdx, totalChunks, chunkData) {
+    const metadata = this.extractMetadata(filePath, fullContent);
+    const ids = this.extractGsdIds(relPath, fullContent);
+    
+    // Extract the section title from the chunk content
+    const sectionMatch = chunkData.content.match(/^(#{1,6}\s+.+)$/m);
+    const section = sectionMatch ? sectionMatch[1] : null;
+
+    return {
+      project_id: this.projectName,
+      type: 'doc',
+      source: relPath,
+      _parent_file: relPath,
+      
+      // Chunk metadata
+      parentId: this.makePointId('doc', relPath),
+      chunkIndex: chunkIdx,
+      totalChunks: totalChunks,
+      
+      // Line range within original file
+      startLine: chunkData.startLine,
+      endLine: chunkData.endLine,
+      
+      // Content — only this chunk's content
+      content: chunkData.content,
+      
+      // File-level metadata
+      title: metadata.title,
+      section: section,
+      kindDetail: 'markdown',
+      
+      // GSD IDs found in this file
+      gsdIds: ids,
+      
+      // Timestamp
+      timestamp: Date.now(),
+    };
+  }
+
   async init() {
     await this.ensureCollection(this.collectionName);
     try {
@@ -255,7 +410,8 @@ class GSDKnowledgeSync {
       }
     }
     
-    // Index documentation files (.md) — one point per file (docs are small enough)
+    // Index documentation files (.md) — chunked for better semantic granularity.
+    // Each chunk gets its own Qdrant point with parentId linking back to the source file.
     let docFileIndex = 0;
     for (const filePath of mdFiles) {
       docFileIndex += 1;
@@ -272,10 +428,29 @@ class GSDKnowledgeSync {
       }
       
       console.log(`[sync] doc ${docFileIndex}/${mdFiles.length}: ${relPath}`);
-      const payload = await this.buildDocPayload(filePath, content, relPath, content);
-      const vector = await this.embedText(this.buildDocText(relPath, content, payload));
       
-      await this.client.upsert(this.collectionName, { points: [{ id, vector: { [this.vectorName]: vector }, payload }] });
+      // Delete old chunks for this file before re-indexing
+      await this.deleteOldChunks(id, relPath);
+      
+      // Chunk the file and index each chunk as a separate point
+      const chunks = this.chunkMarkdownContent(content, 6000, 400);
+      console.log(`[sync] doc chunks ${chunks.length} for ${relPath}`);
+      
+      for (let i = 0; i < chunks.length; i++) {
+        const chunkId = this.makeChunkPointId(id, i);
+        
+        const chunkPayload = await this.buildChunkedDocPayload(
+          filePath, content, relPath, docFileIndex, i, chunks.length, chunks[i]
+        );
+        const vector = await this.embedText(this.buildChunkedDocText(relPath, content, chunkPayload));
+
+        await this.client.upsert(this.collectionName, { points: [{ id: chunkId, vector: { [this.vectorName]: vector }, payload: chunkPayload }] });
+
+        if ((i + 1) % 10 === 0 || i === chunks.length - 1) {
+          console.log(`[sync] doc chunk ${i + 1}/${chunks.length} indexed for ${relPath}`);
+        }
+      }
+      
       syncState[this.indexedFileKey('doc', relPath)] = { path: relPath, type: 'doc', hash };
       updated += 1;
     }
@@ -903,12 +1078,9 @@ class GSDKnowledgeSync {
   }
 
   buildDocText(relPath, content, metadata) {
-    // Truncate content to avoid embedding timeout for large files
-    const MAX_DOC_CHARS = 8000;
-    const truncatedContent = content.length > MAX_DOC_CHARS
-      ? content.slice(0, MAX_DOC_CHARS) + '\n... [truncated]'
-      : content;
-    return [`project:${this.projectName}`, `path:${relPath}`, metadata.title ? `title:${metadata.title}` : null, truncatedContent].filter(Boolean).join('\n');
+    // Legacy function — no longer used (chunking replaced this).
+    // Kept for backward compatibility if needed elsewhere.
+    return [`project:${this.projectName}`, `path:${relPath}`, metadata.title ? `title:${metadata.title}` : null, content].filter(Boolean).join('\n');
   }
 
   buildCodeText(relPath, content, payload) {

@@ -233,7 +233,7 @@ async function setupProject() {
       process.exit(0);
     }
 
-    // If --collection is passed, update only the collection name in .mcp.json
+    // If --collection is passed, update collection + quantization settings in .mcp.json
     if (collectionFlag && !forceFlag) {
       const desiredServerConfig = {
         command: mcpCommand.command,
@@ -242,6 +242,8 @@ async function setupProject() {
           QDRANT_URL: config.QDRANT_URL,
           COLLECTION_NAME: collectionFlag,
           VECTOR_NAME: config.VECTOR_NAME,
+          QDRANT_QUANTIZATION: config.QDRANT_QUANTIZATION || 'turbo',
+          QDRANT_TURBO_BITS: config.QDRANT_TURBO_BITS || 'bits4',
         },
       };
 
@@ -262,6 +264,8 @@ async function setupProject() {
       QDRANT_URL: config.QDRANT_URL,
       COLLECTION_NAME: config.COLLECTION_NAME,
       VECTOR_NAME: config.VECTOR_NAME,
+      QDRANT_QUANTIZATION: config.QDRANT_QUANTIZATION || 'turbo',
+      QDRANT_TURBO_BITS: config.QDRANT_TURBO_BITS || 'bits4',
     },
   };
 

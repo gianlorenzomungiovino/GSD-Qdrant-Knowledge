@@ -67,6 +67,8 @@ function resolveConfig() {
     qdrantUrl: process.env.QDRANT_URL || envOverrides.QDRANT_URL || 'http://localhost:6333',
     collectionName: process.env.COLLECTION_NAME || envOverrides.COLLECTION_NAME || 'gsd_memory',
     vectorName: process.env.VECTOR_NAME || envOverrides.VECTOR_NAME || 'bge-m3-1024',
+    quantization: process.env.QDRANT_QUANTIZATION || envOverrides.QDRANT_QUANTIZATION || 'turbo',
+    turboBits: process.env.QDRANT_TURBO_BITS || envOverrides.QDRANT_TURBO_BITS || 'bits4',
   };
 }
 
@@ -149,7 +151,12 @@ function createMcpServer() {
           return { content: [{ type: 'text', text: JSON.stringify(cachedResult) }] };
         }
 
-        const sync = new GSDKnowledgeSync();
+        const sync = new GSDKnowledgeSync({
+          QDRANT_URL: CONFIG.qdrantUrl,
+          COLLECTION_NAME: CONFIG.collectionName,
+          QDRANT_QUANTIZATION: CONFIG.quantization,
+          QDRANT_TURBO_BITS: CONFIG.turboBits,
+        });
         await sync.init();
 
         const { detectIntent, buildQdrantFilter, extractKeywords } = require(path.join(__dirname, '..', 'intent-detector'));
@@ -490,7 +497,12 @@ function createMcpServer() {
     {},
     async () => {
       try {
-        const sync = new GSDKnowledgeSync();
+        const sync = new GSDKnowledgeSync({
+          QDRANT_URL: CONFIG.qdrantUrl,
+          COLLECTION_NAME: CONFIG.collectionName,
+          QDRANT_QUANTIZATION: CONFIG.quantization,
+          QDRANT_TURBO_BITS: CONFIG.turboBits,
+        });
         await sync.init();
 
         const scrollResult = await sync.client.scroll(CONFIG.collectionName, {
