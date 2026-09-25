@@ -328,6 +328,19 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
       const projIdx = process.argv.indexOf('--project');
       sync.projectName = basename(process.argv[projIdx + 1]);
     }
+
+    // Check quantization mismatch before init (setup only)
+    try {
+      const existing = await sync.client.getCollection(sync.collectionName);
+      const existingQuant = existing?.config?.quantization_config?.turbo;
+      const requestedQuant = sync.quantizationEnabled ? sync.turboBits : 'none';
+      const existingQuantStr = existingQuant ? existingQuant.bits : 'none';
+      if (existingQuantStr !== requestedQuant) {
+        console.log(`⚠️  Collection '${sync.collectionName}' already exists with quantization ${existingQuantStr} — flag ignored.`);
+        console.log(`   To change quantization, delete the collection and run setup again.`);
+      }
+    } catch (_) {}
+
     await sync.init();
     setupShutdownHandler();
     const summary = await sync.syncToGsdMemory();

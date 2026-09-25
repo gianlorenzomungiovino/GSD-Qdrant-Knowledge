@@ -126,18 +126,8 @@ class GSDKnowledgeSync {
 
       if (!namedVector) throw new Error(`Collection ${collectionName} exists without named vector ${this.vectorName}. Recreate it.`);
 
-      // Collection exists with correct vector config — check quantization mismatch.
-      const existingQuant = existing?.config?.quantization_config?.turbo;
-      const requestedQuant = this.quantizationEnabled ? this.turboBits : 'none';
-      const existingQuantStr = existingQuant ? existingQuant.bits : 'none';
-
-      if (existingQuantStr !== requestedQuant) {
-        console.log(`⚠️  Collection '${collectionName}' already exists with quantization ${existingQuantStr} — flag ignored.`);
-        console.log(`   To change quantization, delete the collection and run setup again.`);
-        return;
-      }
-
       // Check if quantization needs upgrading (collection exists without turbo but turbo is enabled).
+      // Note: quantization mismatch warning is handled in setupProject, not here.
       if (this.quantizationEnabled && existing?.config?.quantization_config && !existing.config.quantization_config.turbo) {
         console.log(`[qdrant] Collection ${collectionName} exists without TurboQuant. Upgrading...`);
         await this.client.deleteCollection(collectionName);
