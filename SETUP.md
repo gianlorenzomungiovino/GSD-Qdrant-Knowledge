@@ -142,6 +142,17 @@ Questo scrive nel `.mcp.json`:
 > - Modello embedding: `Xenova/bge-m3`
 > - Distanza: `Cosine`
 
+#### Supporto flag per comando
+
+| Flag              | `setup` | `sync` | `context` | `status` | `delete` | `uninstall` |
+| ----------------- | ------- | ------ | --------- | -------- | -------- | ----------- |
+| `--collection`    | ✅      | ✅     | ✅        | ✅       | ✅       | ✅          |
+| `--qdrant-url`    | ✅      | ✅     | ✅        | —        | —        | —           |
+| `--turbo-bits`    | ✅      | —      | —         | —        | —        | —           |
+| `--quantization`  | ✅      | —      | —         | —        | —        | —           |
+| `--chunk-max`     | ✅      | —      | —         | —        | —        | —           |
+| `--chunk-overlap` | ✅      | —      | —         | —        | —        | —           |
+
 ### Relazione CLI → MCP Server
 
 I flag `--qdrant-url` e `--collection` del `setup` determinano i valori che il MCP server userà per connettersi a Qdrant:
@@ -171,6 +182,21 @@ Questo crea nel `.mcp.json`:
 L'agente (Claude Code, Cursor, ecc.) usa queste variabili per connettersi a Qdrant tramite il MCP server.
 
 **Se non specifichi flag:** il setup usa i default `http://localhost:6333` e `gsd_memory`, che vengono scritti nel `.mcp.json` `env`.
+
+### Quale comando modifica COLLECTION_NAME?
+
+**Solo `setup`** scrive nel `.mcp.json` e quindi modifica `COLLECTION_NAME`.
+
+Gli altri comandi (`sync`, `context`, `status`, `delete`, `uninstall`) **leggono** `COLLECTION_NAME` da `.mcp.json` ma non lo modificano. Posso usare `--collection` per override temporaneo, ma non cambia il file.
+
+**Per cambiare la collection persistente:**
+
+```bash
+# Ricrea .mcp.json con nuova collection
+gsd-qdrant-knowledge setup --collection nuova_collezione
+```
+
+Questo sovrascrive `.mcp.json` con il nuovo valore `COLLECTION_NAME`.
 
 #### Comandi CLI
 
