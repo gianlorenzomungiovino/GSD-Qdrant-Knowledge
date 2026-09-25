@@ -723,27 +723,36 @@ async function runSync() {
       process.exit(1);
     }
 
-    // Read .mcp.json for COLLECTION_NAME and QDRANT_URL
-    const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
-    let mcpCollectionName = null;
-    let mcpQdrantUrl = null;
-
-    if (existsSync(mcpJsonPath)) {
-      const mcpConfig = readJsonFile(mcpJsonPath, null);
-      mcpCollectionName = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.COLLECTION_NAME || null;
-      mcpQdrantUrl = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.QDRANT_URL || null;
-    }
-
     const { args } = parseArgs(process.argv);
-    const config = parseCliConfigFlags(args);
 
-    // Override with .mcp.json values if not explicitly set via CLI
-    if (mcpCollectionName && !args['collection']) {
-      config.COLLECTION_NAME = mcpCollectionName;
+    // Resolve COLLECTION_NAME: CLI flag → .mcp.json → error
+    let collectionName = args['collection'] || null;
+    if (!collectionName) {
+      const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
+      if (existsSync(mcpJsonPath)) {
+        const mcpConfig = readJsonFile(mcpJsonPath, null);
+        collectionName = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.COLLECTION_NAME || null;
+      }
     }
-    if (mcpQdrantUrl && !args['qdrant-url']) {
-      config.QDRANT_URL = mcpQdrantUrl;
+    if (!collectionName) {
+      console.error('No project setup found. Run `gsd-qdrant-knowledge setup` to initialize.');
+      process.exit(1);
     }
+
+    // Resolve QDRANT_URL: CLI flag → .mcp.json → default
+    let qdrantUrl = args['qdrant-url'] || null;
+    if (!qdrantUrl) {
+      const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
+      if (existsSync(mcpJsonPath)) {
+        const mcpConfig = readJsonFile(mcpJsonPath, null);
+        qdrantUrl = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.QDRANT_URL || null;
+      }
+    }
+    qdrantUrl = qdrantUrl || DEFAULT_QDRANT_URL;
+
+    const config = parseCliConfigFlags(args);
+    config.COLLECTION_NAME = collectionName;
+    config.QDRANT_URL = qdrantUrl;
 
     const { GSDKnowledgeSync } = require(templatePath);
     const sync = new GSDKnowledgeSync(config);
@@ -779,7 +788,36 @@ async function runContext(query) {
   const qdrantFilter = intentDetector.buildQdrantFilter(intent);
 
   const { args } = parseArgs(process.argv);
+
+  // Resolve COLLECTION_NAME: CLI flag → .mcp.json → error
+  let collectionName = args['collection'] || null;
+  if (!collectionName) {
+    const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
+    if (existsSync(mcpJsonPath)) {
+      const mcpConfig = readJsonFile(mcpJsonPath, null);
+      collectionName = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.COLLECTION_NAME || null;
+    }
+  }
+  if (!collectionName) {
+    console.error('No project setup found. Run `gsd-qdrant-knowledge setup` to initialize.');
+    process.exit(1);
+  }
+
+  // Resolve QDRANT_URL: CLI flag → .mcp.json → default
+  let qdrantUrl = args['qdrant-url'] || null;
+  if (!qdrantUrl) {
+    const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
+    if (existsSync(mcpJsonPath)) {
+      const mcpConfig = readJsonFile(mcpJsonPath, null);
+      qdrantUrl = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.QDRANT_URL || null;
+    }
+  }
+  qdrantUrl = qdrantUrl || DEFAULT_QDRANT_URL;
+
   const config = parseCliConfigFlags(args);
+  config.COLLECTION_NAME = collectionName;
+  config.QDRANT_URL = qdrantUrl;
+
   const { setupShutdownHandler } = require(templatePath);
   const sync = new GSDKnowledgeSync(config);
   await sync.init();
