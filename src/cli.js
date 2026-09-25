@@ -10,22 +10,13 @@
  */
 
 const { spawnSync } = require('child_process');
-const http = require('http');
 const readline = require('readline');
 const fs = require('fs');
-const { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, unlinkSync } = fs;
-const { join, dirname, basename, relative, resolve } = require('path');
-const os = require('os');
-const { applyRecencyBoost, applySymbolBoost, sortChunksByPosition, formatResultsForOutput, formatResultsForTable, formatConceptsSection } = require('./re-ranking');
-const { getTopPatterns } = require('./pattern-detection');
-const { findRelatedConcepts } = require('./related-concepts');
-const { findRelatedDocs } = require('./related-docs');
+const { existsSync, readFileSync, writeFileSync } = fs;
+const { join, dirname, basename } = require('path');
 
 const PROJECT_ROOT = process.cwd();
-const ROOT_PKG = join(PROJECT_ROOT, 'package.json');
-const API_PKG = join(PROJECT_ROOT, 'apps', 'api', 'package.json');
 const DEFAULT_QDRANT_URL = 'http://localhost:6333';
-const QDRANT_HEALTHZ_PATH = '/healthz';
 const OLD_TOOL_DIR_NAME = 'gsd-qdrant-knowledge';
 
 // ─── Argument parsing ────────────────────────────────────────────────
@@ -135,15 +126,6 @@ function getMcpServerCommand() {
 
 // ─── Helper utilities ────────────────────────────────────────────────
 
-function run(command, args, options = {}) {
-  return spawnSync(command, args, {
-    stdio: 'inherit',
-    shell: true,
-    env: process.env,
-    ...options,
-  });
-}
-
 function findFileInCliRoot(filename) {
   const cliRoot = __dirname;
   const candidates = [
@@ -170,41 +152,42 @@ function writeJsonFile(path, value) {
   writeFileSync(path, JSON.stringify(value, null, 2) + '\n', 'utf8');
 }
 
-function findPackagePath() {
-  if (existsSync(API_PKG)) return API_PKG;
-  if (existsSync(ROOT_PKG)) return ROOT_PKG;
-  return null;
+/**
+ * Read MCP server configuration from .mcp.json.
+ * Returns { collectionName, qdrantUrl } or null values if not found.
+ */
+function readMcpConfig() {
+  const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
+  if (!existsSync(mcpJsonPath)) return { collectionName: null, qdrantUrl: null };
+  const mcpConfig = readJsonFile(mcpJsonPath, null);
+  return {
+    collectionName: mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.COLLECTION_NAME || null,
+    qdrantUrl: mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.QDRANT_URL || null,
+  };
 }
 
-// ─── QDrant health check ─────────────────────────────────────────────
-
-async function checkQdrantHealth(url) {
-  return new Promise((resolve) => {
-    const req = http.get(`${url}${QDRANT_HEALTHZ_PATH}`, (res) => {
-      let body = '';
-      res.on('data', (chunk) => { body += chunk; });
-      res.on('end', () => {
-        const ok = body.includes('ok') || body.includes('passed');
-        resolve(ok);
-      });
-    });
-    req.on('error', () => { resolve(false); });
-    req.setTimeout(3000, () => { req.destroy(); resolve(false); });
-  });
-}
-
-async function ensureQdrantRunning() {
-  const qdrantUrl = process.env.QDRANT_URL || DEFAULT_QDRANT_URL;
-  const healthy = await checkQdrantHealth(qdrantUrl);
-  if (healthy) {
-    console.log('✅ QDrant server detected at ' + qdrantUrl);
-    return { url: qdrantUrl };
+/**
+ * Resolve COLLECTION_NAME: CLI flag → .mcp.json → error.
+ */
+function resolveCollectionName(cliArgs) {
+  let collectionName = cliArgs['collection'] || null;
+  if (!collectionName) {
+    const mcp = readMcpConfig();
+    collectionName = mcp.collectionName;
   }
+  return collectionName;
+}
 
-  console.error('❌ QDrant is not running at ' + qdrantUrl);
-  console.error('   Start it with: docker run -d --name qdrant -p 6333:6333 qdrant/qdrant');
-  console.error('   Or set QDRANT_URL environment variable to your QDrant instance.');
-  process.exit(1);
+/**
+ * Resolve QDRANT_URL: CLI flag → .mcp.json → default.
+ */
+function resolveQdrantUrl(cliArgs) {
+  let qdrantUrl = cliArgs['qdrant-url'] || null;
+  if (!qdrantUrl) {
+    const mcp = readMcpConfig();
+    qdrantUrl = mcp.qdrantUrl;
+  }
+  return qdrantUrl || DEFAULT_QDRANT_URL;
 }
 
 // ─── Setup command (v2.3.3) ──────────────────────────────────────────
@@ -391,23 +374,9 @@ function migrateProject() {
 // ─── Uninstall command ───────────────────────────────────────────────
 
 async function uninstallProjectArtifacts() {
-  // Step 1: Clean up Qdrant collection — read collection name from existing .mcp.json
-  const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
-  let collectionName = null;
-
-  if (existsSync(mcpJsonPath)) {
-    const mcpConfig = readJsonFile(mcpJsonPath, null);
-    collectionName = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.COLLECTION_NAME || null;
-  }
-
-  // Override with CLI flag if provided
-  if (!collectionName) {
-    const { args } = parseArgs(process.argv);
-    const cliConfig = parseCliConfigFlags(args);
-    if (cliConfig.COLLECTION_NAME !== 'gsd_memory') {
-      collectionName = cliConfig.COLLECTION_NAME;
-    }
-  }
+  // Step 1: Clean up Qdrant collection
+  const { args } = parseArgs(process.argv);
+  const collectionName = resolveCollectionName(args);
 
   if (!collectionName) {
     console.log('❌ COLLECTION_NAME not found in .mcp.json. Run setup first.');
@@ -477,16 +446,6 @@ async function uninstallProjectArtifacts() {
 
 // ─── Gitignore helpers ───────────────────────────────────────────────
 
-async function addToGitignore(projectRoot, entry) {
-  const gitignorePath = join(projectRoot, '.gitignore');
-  if (!existsSync(gitignorePath)) return;
-  const content = await fs.promises.readFile(gitignorePath, 'utf8');
-  const lines = content.split('\n');
-  if (lines.some(line => line.trim() === entry)) return;
-  await fs.promises.writeFile(gitignorePath, content + '\n' + entry + '\n', 'utf8');
-  console.log(`📝 Added '${entry}' to .gitignore`);
-}
-
 async function removeFromGitignore(projectRoot, entry) {
   const gitignorePath = join(projectRoot, '.gitignore');
   if (!existsSync(gitignorePath)) return;
@@ -507,16 +466,9 @@ async function removeFromGitignore(projectRoot, entry) {
 async function showStatus() {
   console.log('🔍 GSD-Qdrant — Status\n');
 
-  // Read collection name from .mcp.json
-  const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
-  let collectionName = null;
-  let qdrantUrl = 'http://localhost:6333';
-
-  if (existsSync(mcpJsonPath)) {
-    const mcpConfig = readJsonFile(mcpJsonPath, null);
-    collectionName = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.COLLECTION_NAME || null;
-    qdrantUrl = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.QDRANT_URL || qdrantUrl;
-  }
+  const mcp = readMcpConfig();
+  const collectionName = mcp.collectionName;
+  const qdrantUrl = mcp.qdrantUrl || DEFAULT_QDRANT_URL;
 
   const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
   if (!templatePath) {
@@ -724,31 +676,13 @@ async function runSync() {
     }
 
     const { args } = parseArgs(process.argv);
-
-    // Resolve COLLECTION_NAME: CLI flag → .mcp.json → error
-    let collectionName = args['collection'] || null;
-    if (!collectionName) {
-      const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
-      if (existsSync(mcpJsonPath)) {
-        const mcpConfig = readJsonFile(mcpJsonPath, null);
-        collectionName = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.COLLECTION_NAME || null;
-      }
-    }
+    const collectionName = resolveCollectionName(args);
     if (!collectionName) {
       console.error('No project setup found. Run `gsd-qdrant-knowledge setup` to initialize.');
       process.exit(1);
     }
 
-    // Resolve QDRANT_URL: CLI flag → .mcp.json → default
-    let qdrantUrl = args['qdrant-url'] || null;
-    if (!qdrantUrl) {
-      const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
-      if (existsSync(mcpJsonPath)) {
-        const mcpConfig = readJsonFile(mcpJsonPath, null);
-        qdrantUrl = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.QDRANT_URL || null;
-      }
-    }
-    qdrantUrl = qdrantUrl || DEFAULT_QDRANT_URL;
+    const qdrantUrl = resolveQdrantUrl(args);
 
     const config = parseCliConfigFlags(args);
     config.COLLECTION_NAME = collectionName;
@@ -788,31 +722,13 @@ async function runContext(query) {
   const qdrantFilter = intentDetector.buildQdrantFilter(intent);
 
   const { args } = parseArgs(process.argv);
-
-  // Resolve COLLECTION_NAME: CLI flag → .mcp.json → error
-  let collectionName = args['collection'] || null;
-  if (!collectionName) {
-    const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
-    if (existsSync(mcpJsonPath)) {
-      const mcpConfig = readJsonFile(mcpJsonPath, null);
-      collectionName = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.COLLECTION_NAME || null;
-    }
-  }
+  const collectionName = resolveCollectionName(args);
   if (!collectionName) {
     console.error('No project setup found. Run `gsd-qdrant-knowledge setup` to initialize.');
     process.exit(1);
   }
 
-  // Resolve QDRANT_URL: CLI flag → .mcp.json → default
-  let qdrantUrl = args['qdrant-url'] || null;
-  if (!qdrantUrl) {
-    const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
-    if (existsSync(mcpJsonPath)) {
-      const mcpConfig = readJsonFile(mcpJsonPath, null);
-      qdrantUrl = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.QDRANT_URL || null;
-    }
-  }
-  qdrantUrl = qdrantUrl || DEFAULT_QDRANT_URL;
+  const qdrantUrl = resolveQdrantUrl(args);
 
   const config = parseCliConfigFlags(args);
   config.COLLECTION_NAME = collectionName;
