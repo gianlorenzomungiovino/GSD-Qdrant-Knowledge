@@ -177,7 +177,7 @@ L'agente (Claude Code, Cursor, ecc.) usa queste variabili per connettersi a Qdra
 | Comando                                | Descrizione                              |
 | -------------------------------------- | ---------------------------------------- |
 | `gsd-qdrant-knowledge setup [flags]`   | Setup progetto + indicizzazione iniziale |
-| `gsd-qdrant-knowledge sync [flags]`    | Ricalcola e sincronizza i file           |
+| `gsd-qdrant-knowledge sync`            | Ricalcola embedding dei file modificati  |
 | `gsd-qdrant-knowledge context <query>` | Cerca nella knowledge                    |
 | `gsd-qdrant-knowledge status`          | Stato collection, server, MCP server     |
 | `gsd-qdrant-knowledge delete <nome>`   | Elimina una collection                   |

@@ -722,8 +722,29 @@ async function runSync() {
       console.error('❌ Cannot find gsd-qdrant-template.js.');
       process.exit(1);
     }
+
+    // Read .mcp.json for COLLECTION_NAME and QDRANT_URL
+    const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
+    let mcpCollectionName = null;
+    let mcpQdrantUrl = null;
+
+    if (existsSync(mcpJsonPath)) {
+      const mcpConfig = readJsonFile(mcpJsonPath, null);
+      mcpCollectionName = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.COLLECTION_NAME || null;
+      mcpQdrantUrl = mcpConfig?.mcpServers?.['gsd-qdrant']?.env?.QDRANT_URL || null;
+    }
+
     const { args } = parseArgs(process.argv);
     const config = parseCliConfigFlags(args);
+
+    // Override with .mcp.json values if not explicitly set via CLI
+    if (mcpCollectionName && !args['collection']) {
+      config.COLLECTION_NAME = mcpCollectionName;
+    }
+    if (mcpQdrantUrl && !args['qdrant-url']) {
+      config.QDRANT_URL = mcpQdrantUrl;
+    }
+
     const { GSDKnowledgeSync } = require(templatePath);
     const sync = new GSDKnowledgeSync(config);
     await sync.init();
