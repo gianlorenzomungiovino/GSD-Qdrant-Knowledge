@@ -212,13 +212,49 @@ async function setupProject() {
     console.warn('   Continuing with new setup...\n');
   }
 
-  // 2. Create .mcp.json
+  // 2. Check if .mcp.json already configured
   const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
   const existingMcp = readJsonFile(mcpJsonPath, { mcpServers: {} });
   const mcpServers = existingMcp.mcpServers && typeof existingMcp.mcpServers === 'object'
     ? existingMcp.mcpServers
     : {};
+  const hasGsdQdrant = 'gsd-qdrant' in mcpServers;
 
+  // If already configured, check if user wants to change collection
+  if (hasGsdQdrant) {
+    const { args } = parseArgs(process.argv);
+    const collectionFlag = args['collection'];
+    const forceFlag = args['force'];
+
+    if (!collectionFlag && !forceFlag) {
+      console.log('❌ Project already configured with GSD-Qdrant.');
+      console.log('   To change collection, run: gsd-qdrant-knowledge setup --collection <nome>');
+      console.log('   To force re-setup, run: gsd-qdrant-knowledge setup --force');
+      process.exit(0);
+    }
+
+    // If --collection is passed, update only the collection name in .mcp.json
+    if (collectionFlag && !forceFlag) {
+      const desiredServerConfig = {
+        command: mcpCommand.command,
+        args: [...(mcpCommand.args || []), '--project', PROJECT_ROOT],
+        env: {
+          QDRANT_URL: config.QDRANT_URL,
+          COLLECTION_NAME: collectionFlag,
+          VECTOR_NAME: config.VECTOR_NAME,
+        },
+      };
+
+      mcpServers['gsd-qdrant'] = desiredServerConfig;
+      existingMcp.mcpServers = mcpServers;
+      writeJsonFile(mcpJsonPath, existingMcp);
+      console.log(`📝 Updated .mcp.json: COLLECTION_NAME = ${collectionFlag}`);
+      console.log('ℹ️  Collection changed. Run `gsd-qdrant-knowledge sync` to re-index.');
+      process.exit(0);
+    }
+  }
+
+  // 2b. Create or overwrite .mcp.json (--force or first-time setup)
   const desiredServerConfig = {
     command: mcpCommand.command,
     args: [...(mcpCommand.args || []), '--project', PROJECT_ROOT],
@@ -229,18 +265,10 @@ async function setupProject() {
     },
   };
 
-  const previousConfig = mcpServers['gsd-qdrant'] || null;
-  const previousStr = previousConfig ? JSON.stringify(previousConfig) : null;
-  const nextStr = JSON.stringify(desiredServerConfig);
-
-  if (previousStr !== nextStr) {
-    mcpServers['gsd-qdrant'] = desiredServerConfig;
-    existingMcp.mcpServers = mcpServers;
-    writeJsonFile(mcpJsonPath, existingMcp);
-    console.log('📝 Created/Updated: .mcp.json');
-  } else {
-    console.log('ℹ️  .mcp.json already configured');
-  }
+  mcpServers['gsd-qdrant'] = desiredServerConfig;
+  existingMcp.mcpServers = mcpServers;
+  writeJsonFile(mcpJsonPath, existingMcp);
+  console.log('📝 Created/Updated: .mcp.json');
 
   // 3. Install post-commit hook
   installPostCommitHook();
