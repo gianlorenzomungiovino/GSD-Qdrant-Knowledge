@@ -61,12 +61,34 @@ Esegui nella root del progetto che vuoi integrare:
 gsd-qdrant-knowledge setup
 ```
 
-Il comando `setup`:
-
+**Prima esecuzione** (nessun `.mcp.json`):
 - crea `.mcp.json` con configurazione del server MCP (`gsd-qdrant`)
 - installa l'hook `.git/hooks/post-commit` per auto-sync
 - crea `.gsd/KNOWLEDGE.md` con istruzioni per l'agent (se non esiste)
 - esegue la sincronizzazione iniziale di `.gsd/` e codice sorgente
+
+**Progetto già configurato** (`.mcp.json` esistente):
+
+```bash
+gsd-qdrant-knowledge setup
+# ❌ Project already configured with GSD-Qdrant.
+#    To change collection, run: gsd-qdrant-knowledge setup --collection <nome>
+#    To force re-setup, run: gsd-qdrant-knowledge setup --force
+```
+
+**Cambiare collection** (senza rifare il sync):
+
+```bash
+gsd-qdrant-knowledge setup --collection nuova_collezione
+# 📝 Updated .mcp.json: COLLECTION_NAME = nuova_collezione
+# ℹ️  Collection changed. Run `gsd-qdrant-knowledge sync` to re-index.
+```
+
+**Forzare re-setup** (sovrascrive tutto + sync):
+
+```bash
+gsd-qdrant-knowledge setup --force
+```
 
 ### Migrazione da v2.3.1
 
@@ -187,16 +209,23 @@ L'agente (Claude Code, Cursor, ecc.) usa queste variabili per connettersi a Qdra
 
 **Solo `setup`** scrive nel `.mcp.json` e quindi modifica `COLLECTION_NAME`.
 
-Gli altri comandi (`sync`, `context`, `status`, `delete`, `uninstall`) **leggono** `COLLECTION_NAME` da `.mcp.json` ma non lo modificano. Posso usare `--collection` per override temporaneo, ma non cambia il file.
+Gli altri comandi (`sync`, `context`, `status`, `delete`, `uninstall`) **leggono** `COLLECTION_NAME` da `.mcp.json` ma non lo modificano.
 
 **Per cambiare la collection persistente:**
 
 ```bash
-# Ricrea .mcp.json con nuova collection
+# Aggiorna solo .mcp.json (senza sync)
 gsd-qdrant-knowledge setup --collection nuova_collezione
+
+# Poi, se vuoi re-indicizzare
+gsd-qdrant-knowledge sync
 ```
 
-Questo sovrascrive `.mcp.json` con il nuovo valore `COLLECTION_NAME`.
+**Per cambiare anche l'URL di Qdrant:**
+
+```bash
+gsd-qdrant-knowledge setup --qdrant-url http://remoto:6333 --collection nuova_collezione
+```
 
 #### Comandi CLI
 
