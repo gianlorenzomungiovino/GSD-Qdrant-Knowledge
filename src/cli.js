@@ -304,18 +304,14 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
   }
 
   // 5. Check dependencies
-  const pkgPath = findPackagePath();
-  if (!pkgPath) {
+  if (!existsSync(join(PROJECT_ROOT, 'package.json'))) {
     console.error('❌ No package.json found. Are you in a Node.js project?');
     process.exit(1);
   }
 
   console.log(`📁 Project: ${basename(PROJECT_ROOT)}`);
 
-  // 6. Ensure QDrant is running before initial sync (AWAITED — no race condition)
-  await ensureQdrantRunning();
-
-  // 7. Run initial sync — identical flow to runSync()
+  // Run initial sync — identical flow to runSync()
   console.log('\n🔄 Running initial sync...');
   try {
     const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
