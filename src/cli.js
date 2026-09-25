@@ -475,9 +475,9 @@ async function removeFromGitignore(projectRoot, entry) {
 async function showStatus() {
   console.log('🔍 GSD-Qdrant — Status\n');
 
-  const mcp = readMcpConfig();
-  const collectionName = mcp.collectionName;
-  const qdrantUrl = mcp.qdrantUrl || DEFAULT_QDRANT_URL;
+  const { args } = parseArgs(process.argv);
+  const collectionName = resolveCollectionName(args);
+  const qdrantUrl = resolveQdrantUrl(args);
 
   const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
   if (!templatePath) {
