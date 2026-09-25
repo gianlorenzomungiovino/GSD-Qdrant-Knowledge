@@ -126,24 +126,30 @@ class GSDKnowledgeSync {
 
       if (!namedVector) throw new Error(`Collection ${collectionName} exists without named vector ${this.vectorName}. Recreate it.`);
 
-      // Collection exists with correct vector config — check if quantization needs upgrading.
-      // Qdrant 1.18+ supports TurboQuant. If the collection was created before quantization
-      // was enabled, we need to recreate it to apply quantization (not supported as an update).
-      if (this.quantizationEnabled && existing?.config?.quantization_config) {
-        const hasQuantization = existing.config.quantization_config.turbo !== undefined;
-        if (!hasQuantization) {
-          console.log(`[qdrant] Collection ${collectionName} exists without quantization. Upgrading to TurboQuant...`);
-          await this.client.deleteCollection(collectionName);
-          await this.client.createCollection(collectionName, collectionConfig);
-          console.log(`[qdrant] Collection ${collectionName} recreated with TurboQuant (${this.turboBits}). Full re-index required.`);
+      // Collection exists with correct vector config — check quantization mismatch.
+      const existingQuant = existing?.config?.quantization_config?.turbo;
+      const requestedQuant = this.quantizationEnabled ? this.turboBits : 'none';
+      const existingQuantStr = existingQuant ? existingQuant.bits : 'none';
 
-          // Reset sync state to force full re-index
-          try {
-            await fs.mkdir(dirname(STATE_FILE), { recursive: true });
-            await fs.writeFile(STATE_FILE, JSON.stringify({ lastSync: null, indexed: {} }, null, 2));
-          } catch (_) {}
-          return;
-        }
+      if (existingQuantStr !== requestedQuant) {
+        console.log(`⚠️  Collection '${collectionName}' already exists with quantization ${existingQuantStr} — flag ignored.`);
+        console.log(`   To change quantization, delete the collection and run setup again.`);
+        return;
+      }
+
+      // Check if quantization needs upgrading (collection exists without turbo but turbo is enabled).
+      if (this.quantizationEnabled && existing?.config?.quantization_config && !existing.config.quantization_config.turbo) {
+        console.log(`[qdrant] Collection ${collectionName} exists without TurboQuant. Upgrading...`);
+        await this.client.deleteCollection(collectionName);
+        await this.client.createCollection(collectionName, collectionConfig);
+        console.log(`[qdrant] Collection ${collectionName} recreated with TurboQuant (${this.turboBits}). Full re-index required.`);
+
+        // Reset sync state to force full re-index
+        try {
+          await fs.mkdir(dirname(STATE_FILE), { recursive: true });
+          await fs.writeFile(STATE_FILE, JSON.stringify({ lastSync: null, indexed: {} }, null, 2));
+        } catch (_) {}
+        return;
       }
 
       return;
