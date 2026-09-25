@@ -903,7 +903,12 @@ class GSDKnowledgeSync {
   }
 
   buildDocText(relPath, content, metadata) {
-    return [`project:${this.projectName}`, `path:${relPath}`, metadata.title ? `title:${metadata.title}` : null, content].filter(Boolean).join('\n');
+    // Truncate content to avoid embedding timeout for large files
+    const MAX_DOC_CHARS = 8000;
+    const truncatedContent = content.length > MAX_DOC_CHARS
+      ? content.slice(0, MAX_DOC_CHARS) + '\n... [truncated]'
+      : content;
+    return [`project:${this.projectName}`, `path:${relPath}`, metadata.title ? `title:${metadata.title}` : null, truncatedContent].filter(Boolean).join('\n');
   }
 
   buildCodeText(relPath, content, payload) {
