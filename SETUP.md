@@ -62,6 +62,7 @@ gsd-qdrant-knowledge setup
 ```
 
 **Prima esecuzione** (nessun `.mcp.json`):
+
 - crea `.mcp.json` con configurazione del server MCP (`gsd-qdrant`)
 - installa l'hook `.git/hooks/post-commit` per auto-sync
 - crea `.gsd/KNOWLEDGE.md` con istruzioni per l'agent (se non esiste)

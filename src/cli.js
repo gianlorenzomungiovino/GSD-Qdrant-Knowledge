@@ -729,6 +729,24 @@ async function runSync() {
     config.COLLECTION_NAME = collectionName;
     config.QDRANT_URL = qdrantUrl;
 
+    // Read quantization settings from .mcp.json if not overridden by CLI flags
+    const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
+    if (existsSync(mcpJsonPath)) {
+      try {
+        const mcpConfig = JSON.parse(readFileSync(mcpJsonPath, 'utf8'));
+        const serverConfig = mcpConfig.mcpServers?.['gsd-qdrant'];
+        if (serverConfig?.env) {
+          // Only use .mcp.json values if CLI flag was not explicitly passed
+          if (args['turbo-bits'] === undefined && serverConfig.env.QDRANT_TURBO_BITS) {
+            config.QDRANT_TURBO_BITS = serverConfig.env.QDRANT_TURBO_BITS;
+          }
+          if (args['quantization'] === undefined && serverConfig.env.QDRANT_QUANTIZATION) {
+            config.QDRANT_QUANTIZATION = serverConfig.env.QDRANT_QUANTIZATION;
+          }
+        }
+      } catch (_) {}
+    }
+
     const { GSDKnowledgeSync } = require(templatePath);
     const sync = new GSDKnowledgeSync(config);
     await sync.init();
