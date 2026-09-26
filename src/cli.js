@@ -173,7 +173,11 @@ function resolveCollectionName(cliArgs) {
   let collectionName = cliArgs['collection'] || null;
   if (!collectionName) {
     const mcp = readMcpConfig();
-    collectionName = mcp.collectionName;
+    collectionName = mcp.collectionName || null;
+  }
+  // Fallback to system env (source of truth per M001)
+  if (!collectionName) {
+    collectionName = process.env.COLLECTION_NAME || null;
   }
   return collectionName;
 }
@@ -188,6 +192,25 @@ function resolveQdrantUrl(cliArgs) {
     qdrantUrl = mcp.qdrantUrl;
   }
   return qdrantUrl || DEFAULT_QDRANT_URL;
+}
+
+/**
+ * Resolve quantization from existing Qdrant collection.
+ * Returns { quantization: 'turbo'|'none', turboBits: string|null } or null if collection doesn't exist.
+ */
+async function resolveCollectionQuantization(collectionName, qdrantUrl) {
+  try {
+    const { QdrantClient } = require('@qdrant/js-client-rest');
+    const client = new QdrantClient({ url: qdrantUrl });
+    const existing = await client.getCollection(collectionName);
+    const existingQuant = existing?.config?.quantization_config?.turbo;
+    if (existingQuant) {
+      return { quantization: 'turbo', turboBits: existingQuant.bits };
+    }
+    return { quantization: 'none', turboBits: null };
+  } catch (err) {
+    return null; // Collection doesn't exist
+  }
 }
 
 // ─── Setup command (v2.3.3) ──────────────────────────────────────────
@@ -235,16 +258,35 @@ async function setupProject() {
 
     // If --collection is passed, update collection + quantization settings in .mcp.json
     if (collectionFlag && !forceFlag) {
+      const env = {
+        QDRANT_URL: config.QDRANT_URL,
+        COLLECTION_NAME: collectionFlag,
+        VECTOR_NAME: config.VECTOR_NAME,
+      };
+
+      // Use collection's quantization as source of truth if it already exists
+      const quantInfo = await resolveCollectionQuantization(collectionFlag, config.QDRANT_URL);
+      if (quantInfo) {
+        env.QDRANT_QUANTIZATION = quantInfo.quantization;
+        if (quantInfo.quantization === 'turbo' && quantInfo.turboBits) {
+          env.QDRANT_TURBO_BITS = quantInfo.turboBits;
+          console.log(`📝 Collection '${collectionFlag}' uses TurboQuant (${quantInfo.turboBits}).`);
+        } else {
+          console.log(`📝 Collection '${collectionFlag}' has no quantization.`);
+        }
+      } else {
+        // Collection doesn't exist — use CLI/default values
+        env.QDRANT_QUANTIZATION = config.QDRANT_QUANTIZATION || 'turbo';
+        if (config.QDRANT_QUANTIZATION !== 'none') {
+          env.QDRANT_TURBO_BITS = config.QDRANT_TURBO_BITS || 'bits4';
+        }
+        console.log(`📝 Collection '${collectionFlag}' not found. Using CLI defaults.`);
+      }
+
       const desiredServerConfig = {
         command: mcpCommand.command,
         args: [...(mcpCommand.args || []), '--project', PROJECT_ROOT],
-        env: {
-          QDRANT_URL: config.QDRANT_URL,
-          COLLECTION_NAME: collectionFlag,
-          VECTOR_NAME: config.VECTOR_NAME,
-          QDRANT_QUANTIZATION: config.QDRANT_QUANTIZATION || 'turbo',
-          QDRANT_TURBO_BITS: config.QDRANT_TURBO_BITS || 'bits4',
-        },
+        env,
       };
 
       mcpServers['gsd-qdrant'] = desiredServerConfig;
@@ -257,16 +299,35 @@ async function setupProject() {
   }
 
   // 2b. Create or overwrite .mcp.json (--force or first-time setup)
+  const env = {
+    QDRANT_URL: config.QDRANT_URL,
+    COLLECTION_NAME: config.COLLECTION_NAME,
+    VECTOR_NAME: config.VECTOR_NAME,
+  };
+
+  // Use collection's quantization as source of truth if it already exists
+  const quantInfo = await resolveCollectionQuantization(config.COLLECTION_NAME, config.QDRANT_URL);
+  if (quantInfo) {
+    env.QDRANT_QUANTIZATION = quantInfo.quantization;
+    if (quantInfo.quantization === 'turbo' && quantInfo.turboBits) {
+      env.QDRANT_TURBO_BITS = quantInfo.turboBits;
+      console.log(`📝 Collection '${config.COLLECTION_NAME}' uses TurboQuant (${quantInfo.turboBits}).`);
+    } else {
+      console.log(`📝 Collection '${config.COLLECTION_NAME}' has no quantization.`);
+    }
+  } else {
+    // Collection doesn't exist — use CLI/default values
+    env.QDRANT_QUANTIZATION = config.QDRANT_QUANTIZATION || 'turbo';
+    if (config.QDRANT_QUANTIZATION !== 'none') {
+      env.QDRANT_TURBO_BITS = config.QDRANT_TURBO_BITS || 'bits4';
+    }
+    console.log(`📝 Collection '${config.COLLECTION_NAME}' not found. Using CLI defaults.`);
+  }
+
   const desiredServerConfig = {
     command: mcpCommand.command,
     args: [...(mcpCommand.args || []), '--project', PROJECT_ROOT],
-    env: {
-      QDRANT_URL: config.QDRANT_URL,
-      COLLECTION_NAME: config.COLLECTION_NAME,
-      VECTOR_NAME: config.VECTOR_NAME,
-      QDRANT_QUANTIZATION: config.QDRANT_QUANTIZATION || 'turbo',
-      QDRANT_TURBO_BITS: config.QDRANT_TURBO_BITS || 'bits4',
-    },
+    env,
   };
 
   mcpServers['gsd-qdrant'] = desiredServerConfig;
@@ -731,18 +792,15 @@ async function runSync() {
 
     // Read quantization settings from .mcp.json if not overridden by CLI flags
     const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
-    if (existsSync(mcpJsonPath)) {
+    if (existsSync(mcpJsonPath) && args['quantization'] === undefined) {
       try {
         const mcpConfig = JSON.parse(readFileSync(mcpJsonPath, 'utf8'));
         const serverConfig = mcpConfig.mcpServers?.['gsd-qdrant'];
-        if (serverConfig?.env) {
-          // Only use .mcp.json values if CLI flag was not explicitly passed
-          if (args['turbo-bits'] === undefined && serverConfig.env.QDRANT_TURBO_BITS) {
-            config.QDRANT_TURBO_BITS = serverConfig.env.QDRANT_TURBO_BITS;
-          }
-          if (args['quantization'] === undefined && serverConfig.env.QDRANT_QUANTIZATION) {
-            config.QDRANT_QUANTIZATION = serverConfig.env.QDRANT_QUANTIZATION;
-          }
+        if (serverConfig?.env?.QDRANT_QUANTIZATION) {
+          config.QDRANT_QUANTIZATION = serverConfig.env.QDRANT_QUANTIZATION;
+        }
+        if (serverConfig?.env?.QDRANT_TURBO_BITS) {
+          config.QDRANT_TURBO_BITS = serverConfig.env.QDRANT_TURBO_BITS;
         }
       } catch (_) {}
     }
@@ -769,6 +827,24 @@ async function runContext(query) {
 
   const { GSDKnowledgeSync } = require(templatePath);
   const intentDetector = require(findFileInCliRoot('intent-detector.js') || 'src/intent-detector.js');
+
+  // Load re-ranking utilities
+  const {
+    sortChunksByPosition,
+    applyRecencyBoost,
+    applySymbolBoost,
+    formatResultsForOutput,
+    formatResultsForTable,
+    formatConceptsSection,
+  } = require(findFileInCliRoot('re-ranking.js') || 'src/re-ranking.js');
+
+  // Load pattern detection
+  const { getTopPatterns } = require(findFileInCliRoot('pattern-detection.js') || 'src/pattern-detection.js');
+
+  // Load related concepts and docs
+  const { findRelatedConcepts } = require(findFileInCliRoot('related-concepts.js') || 'src/related-concepts.js');
+  const { findRelatedDocs } = require(findFileInCliRoot('related-docs.js') || 'src/related-docs.js');
+
   const project_id = basename(PROJECT_ROOT);
 
   if (!query) {
@@ -809,9 +885,11 @@ async function runContext(query) {
   const start = Date.now();
   let hits = [];
   let groupCount = 0;
+
+  // Qdrant 1.19: use queryGroups() — server-side grouping works
   try {
     const groupConfig = {
-      query: { nearest: { name: sync.vectorName, vector } },
+      vector: { name: sync.vectorName, vector },
       group_by: 'source',
       group_size: GROUP_SIZE,
       limit: LIMIT * 3,
@@ -826,27 +904,7 @@ async function runContext(query) {
       hits = hits.concat(group.hits);
     }
   } catch (groupErr) {
-    try {
-      const searchConfig = {
-        query: { nearest: { name: sync.vectorName, vector } },
-        limit: LIMIT * 10,
-        with_payload: true,
-        with_vector: false,
-      };
-      if (qdrantFilter) searchConfig.filter = qdrantFilter;
-      const searchResult = await sync.client.query(sync.collectionName, searchConfig);
-      const rawHits = searchResult.points;
-      const sourceCounts = {};
-      for (const hit of rawHits) {
-        const src = hit.payload && hit.payload.source;
-        if (!src || (sourceCounts[src] || 0) >= GROUP_SIZE) continue;
-        sourceCounts[src] = (sourceCounts[src] || 0) + 1;
-        hits.push(hit);
-      }
-      groupCount = Object.keys(sourceCounts).length;
-    } catch (searchErr) {
-      console.warn('[qdrant] search also failed:', searchErr.message);
-    }
+    console.warn('[qdrant] queryGroups failed:', groupErr.message);
   }
 
   const totalResults = hits.length;

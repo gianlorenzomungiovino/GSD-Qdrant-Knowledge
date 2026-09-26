@@ -1,38 +1,38 @@
 # SETUP
 
-Guida rapida al setup della CLI e di Qdrant.
+Quick setup guide for the CLI and Qdrant.
 
-> **Panoramica completa del tool e delle features:** [README.md](README.md)
+> **Complete tool overview and features:** [README.md](README.md)
 
 ---
 
-## 1. Installa la CLI
+## 1. Install the CLI
 
-Da npm (globale):
+Globally via npm:
 
 ```bash
 npm install -g gsd-qdrant-knowledge
 ```
 
-Oppure locale in un progetto:
+Or locally in a project:
 
 ```bash
 npm install gsd-qdrant-knowledge
 ```
 
-Verifica:
+Verify:
 
 ```bash
 gsd-qdrant-knowledge --version
 ```
 
-> **Nota:** La CLI va installata una volta sola sul sistema. Non va copiata dentro i progetti.
+> **Note:** The CLI is installed once on the system. It is not copied into projects.
 
-## 2. Avvia Qdrant
+## 2. Start Qdrant
 
-Qdrant deve essere in esecuzione su `localhost:6333`.
+Qdrant must be running on `localhost:6333`.
 
-### Docker (consigliato)
+### Docker (recommended)
 
 ```bash
 docker run -d \
@@ -41,207 +41,199 @@ docker run -d \
   qdrant/qdrant
 ```
 
-Verifica: `curl http://localhost:6333/healthz` → `"healthz check passed"`
+Verify: `curl http://localhost:6333/healthz` → `"healthz check passed"`
 
 Dashboard: `http://localhost:6333/dashboard`
 
-### Installazione standalone
+### Standalone installation
 
-Scarica il binary da [GitHub releases](https://github.com/qdrant/qdrant/releases) e lancialo:
+Download the binary from [GitHub releases](https://github.com/qdrant/qdrant/releases) and run it:
 
 ```bash
 ./qdrant --config config.yaml
 ```
 
-## 3. Setup nel progetto
+## 3. Setup in the project
 
-Esegui nella root del progetto che vuoi integrare:
+Run in the root of the project you want to integrate:
 
 ```bash
 gsd-qdrant-knowledge setup
 ```
 
-**Prima esecuzione** (nessun `.mcp.json`):
+**First run** (no `.mcp.json` exists):
 
-- crea `.mcp.json` con configurazione del server MCP (`gsd-qdrant`)
-- installa l'hook `.git/hooks/post-commit` per auto-sync
-- crea `.gsd/KNOWLEDGE.md` con istruzioni per l'agent (se non esiste)
-- esegue la sincronizzazione iniziale di `.gsd/` e codice sorgente
+- creates `.mcp.json` with MCP server configuration (`gsd-qdrant`)
+- installs the `.git/hooks/post-commit` hook for auto-sync
+- creates `.gsd/KNOWLEDGE.md` with agent instructions (if it doesn't exist)
+- runs the initial synchronization of `.gsd/` and source code
 
-**Progetto già configurato** (`.mcp.json` esistente):
+**Project already configured** (`.mcp.json` exists):
 
 ```bash
 gsd-qdrant-knowledge setup
 # ❌ Project already configured with GSD-Qdrant.
-#    To change collection, run: gsd-qdrant-knowledge setup --collection <nome>
+#    To change collection, run: gsd-qdrant-knowledge setup --collection <name>
 #    To force re-setup, run: gsd-qdrant-knowledge setup --force
 ```
 
-**Cambiare collection** (senza rifare il sync):
+**Change collection** (without re-syncing):
 
 ```bash
-gsd-qdrant-knowledge setup --collection nuova_collezione
-# 📝 Updated .mcp.json: COLLECTION_NAME = nuova_collezione
+gsd-qdrant-knowledge setup --collection new_collection
+# 📝 Updated .mcp.json: COLLECTION_NAME = new_collection
 # ℹ️  Collection changed. Run `gsd-qdrant-knowledge sync` to re-index.
 ```
 
-**Forzare re-setup** (sovrascrive tutto + sync):
+**Force re-setup** (overwrites everything + sync):
 
 ```bash
 gsd-qdrant-knowledge setup --force
 ```
 
-### Migrazione da v2.3.1
+### Migration from v2.3.1
 
-Se hai già installato una versione precedente (con la cartella `gsd-qdrant-knowledge/` copiata nel progetto):
+If you have an older installation (with the `gsd-qdrant-knowledge/` folder copied into the project):
 
 ```bash
 gsd-qdrant-knowledge migrate
 ```
 
-Questo rimuove la vecchia cartella, pulisce `.gitignore` e suggerisce di lanciare `setup`.
+This removes the old folder, cleans `.gitignore`, and suggests running `setup`.
 
-## 4. Verifica rapida
+## 4. Quick verification
 
-Verifica MCP nel progetto:
+Verify MCP in the project:
 
 ```bash
 cat .mcp.json
 ```
 
-Dovresti vedere il server `gsd-qdrant` con command, args e env configurati.
+You should see the `gsd-qdrant` server with command, args, and env configured.
 
-## 5. Configurazione
+## 5. Configuration
 
-Il CLI e il MCP server usano variabili separate, configurate in posti diversi.
+The tool uses `.mcp.json` as the source of truth for configuration. CLI flags override `.mcp.json` values only for the duration of the command.
 
-### CLI (`gsd-qdrant-knowledge`)
+### `.mcp.json` — source of truth
 
-Configurazione tramite **flag da riga di comando** — nessun file necessario.
+The `.mcp.json` file contains **all** configuration env vars:
 
-**Esempio — set up con TurboQuant a 2 bit:**
+```json
+{
+  "mcpServers": {
+    "gsd-qdrant": {
+      "command": "node",
+      "args": ["path/to/gsd-qdrant-mcp/index.js", "--project", "/path/to/project"],
+      "env": {
+        "QDRANT_URL": "http://localhost:6333",
+        "COLLECTION_NAME": "my_project",
+        "VECTOR_NAME": "bge-m3-1024",
+        "QDRANT_QUANTIZATION": "turbo",
+        "QDRANT_TURBO_BITS": "bits4"
+      }
+    }
+  }
+}
+```
+
+**Env fields:**
+
+| Variable              | Default                 | Description                                   |
+| --------------------- | ----------------------- | --------------------------------------------- |
+| `QDRANT_URL`          | `http://localhost:6333` | Qdrant server URL                             |
+| `COLLECTION_NAME`     | `gsd_memory`            | Collection name                               |
+| `VECTOR_NAME`         | `bge-m3-1024`           | Vector name (fixed)                           |
+| `QDRANT_QUANTIZATION` | `turbo`                 | `turbo` or `none`                             |
+| `QDRANT_TURBO_BITS`   | `bits4`                 | TQ bits: `bits4`, `bits2`, `bits1_5`, `bits1` |
+
+### CLI flags
+
+CLI flags override `.mcp.json` values only for the duration of the command:
+
+**Example — setup with TurboQuant at 2 bits:**
 
 ```bash
 gsd-qdrant-knowledge setup --turbo-bits bits2
 ```
 
-**Esempio — Qdrant su remoto:**
+**Example — remote Qdrant:**
 
 ```bash
 gsd-qdrant-knowledge setup --qdrant-url http://remote-server:6333
 ```
 
-**Esempio — Qdrant remoto + collection personalizzata:**
+**Example — remote Qdrant + custom collection:**
 
 ```bash
-gsd-qdrant-knowledge setup --qdrant-url http://remoto:6333 --collection my_project
+gsd-qdrant-knowledge setup --qdrant-url http://remote:6333 --collection my_project
 ```
 
-Questo scrive nel `.mcp.json`:
+This writes to `.mcp.json`:
 
 ```json
 "env": {
-  "QDRANT_URL": "http://remoto:6333",
+  "QDRANT_URL": "http://remote:6333",
   "COLLECTION_NAME": "my_project",
-  "VECTOR_NAME": "bge-m3-1024"
+  "VECTOR_NAME": "bge-m3-1024",
+  "QDRANT_QUANTIZATION": "turbo",
+  "QDRANT_TURBO_BITS": "bits4"
 }
 ```
 
-#### Flag CLI
+#### CLI flags reference
 
-| Flag              | Default                 | Descrizione                                   |
-| ----------------- | ----------------------- | --------------------------------------------- |
-| `--qdrant-url`    | `http://localhost:6333` | URL server Qdrant                             |
-| `--collection`    | `gsd_memory`            | Nome collection                               |
-| `--turbo-bits`    | `bits4`                 | Bits TQ: `bits4`, `bits2`, `bits1_5`, `bits1` |
-| `--quantization`  | `turbo`                 | `turbo` o `none`                              |
-| `--chunk-max`     | `1500`                  | Max chars per chunk                           |
-| `--chunk-overlap` | `200`                   | Overlap tra chunk                             |
-| `--verbose`       | —                       | Log dettagliati                               |
+| Flag              | Default                 | Supported by                                    |
+| ----------------- | ----------------------- | ----------------------------------------------- |
+| `--qdrant-url`    | `http://localhost:6333` | `setup`, `sync`, `context`, `status`            |
+| `--collection`    | `gsd_memory`            | `setup`, `sync`, `context`, `status`, `delete`, `uninstall` |
+| `--turbo-bits`    | `bits4`                 | `setup`                                         |
+| `--quantization`  | `turbo`                 | `setup`                                         |
+| `--chunk-max`     | `1500`                  | `setup`                                         |
+| `--chunk-overlap` | `200`                   | `setup`                                         |
 
-> **Valori fissi (non modificabili):**
+> **Fixed values (not configurable):**
 >
-> - Vettore: `bge-m3-1024` (1024 dimensioni)
-> - Modello embedding: `Xenova/bge-m3`
-> - Distanza: `Cosine`
+> - Vector: `bge-m3-1024` (1024 dimensions)
+> - Embedding model: `Xenova/bge-m3`
+> - Distance: `Cosine`
 
-#### Supporto flag per comando
+### Which command modifies COLLECTION_NAME?
 
-| Flag              | `setup` | `sync` | `context` | `status` | `delete` | `uninstall` |
-| ----------------- | ------- | ------ | --------- | -------- | -------- | ----------- |
-| `--collection`    | ✅      | ✅     | ✅        | ✅       | ✅       | ✅          |
-| `--qdrant-url`    | ✅      | ✅     | ✅        | —        | —        | —           |
-| `--turbo-bits`    | ✅      | —      | —         | —        | —        | —           |
-| `--quantization`  | ✅      | —      | —         | —        | —        | —           |
-| `--chunk-max`     | ✅      | —      | —         | —        | —        | —           |
-| `--chunk-overlap` | ✅      | —      | —         | —        | —        | —           |
+**Only `setup`** writes to `.mcp.json` and thus modifies `COLLECTION_NAME`.
 
-### Relazione CLI → MCP Server
+Other commands (`sync`, `context`, `status`, `delete`, `uninstall`) **read** `COLLECTION_NAME` from `.mcp.json` but do not modify it.
 
-I flag `--qdrant-url` e `--collection` del `setup` determinano i valori che il MCP server userà per connettersi a Qdrant:
-
-| Flag CLI       | Variabile MCP     | Dove si vede                                              |
-| -------------- | ----------------- | --------------------------------------------------------- |
-| `--qdrant-url` | `QDRANT_URL`      | `.mcp.json` → `mcpServers.gsd-qdrant.env.QDRANT_URL`      |
-| `--collection` | `COLLECTION_NAME` | `.mcp.json` → `mcpServers.gsd-qdrant.env.COLLECTION_NAME` |
-
-**Esempio:**
+**To change the persistent collection:**
 
 ```bash
-# Setup con Qdrant remoto e collection personalizzata
-gsd-qdrant-knowledge setup --qdrant-url http://remoto:6333 --collection my_project
-```
+# Update only .mcp.json (no sync)
+gsd-qdrant-knowledge setup --collection new_collection
 
-Questo crea nel `.mcp.json`:
-
-```json
-"env": {
-  "QDRANT_URL": "http://remoto:6333",
-  "COLLECTION_NAME": "my_project",
-  "VECTOR_NAME": "bge-m3-1024"
-}
-```
-
-L'agente (Claude Code, Cursor, ecc.) usa queste variabili per connettersi a Qdrant tramite il MCP server.
-
-**Se non specifichi flag:** il setup usa i default `http://localhost:6333` e `gsd_memory`, che vengono scritti nel `.mcp.json` `env`.
-
-### Quale comando modifica COLLECTION_NAME?
-
-**Solo `setup`** scrive nel `.mcp.json` e quindi modifica `COLLECTION_NAME`.
-
-Gli altri comandi (`sync`, `context`, `status`, `delete`, `uninstall`) **leggono** `COLLECTION_NAME` da `.mcp.json` ma non lo modificano.
-
-**Per cambiare la collection persistente:**
-
-```bash
-# Aggiorna solo .mcp.json (senza sync)
-gsd-qdrant-knowledge setup --collection nuova_collezione
-
-# Poi, se vuoi re-indicizzare
+# Then, if you want to re-index
 gsd-qdrant-knowledge sync
 ```
 
-**Per cambiare anche l'URL di Qdrant:**
+**To also change the Qdrant URL:**
 
 ```bash
-gsd-qdrant-knowledge setup --qdrant-url http://remoto:6333 --collection nuova_collezione
+gsd-qdrant-knowledge setup --qdrant-url http://remote:6333 --collection new_collection
 ```
 
-#### Comandi CLI
+#### CLI commands
 
-| Comando                                | Descrizione                              |
+| Command                                | Description                              |
 | -------------------------------------- | ---------------------------------------- |
-| `gsd-qdrant-knowledge setup [flags]`   | Setup progetto + indicizzazione iniziale |
-| `gsd-qdrant-knowledge sync`            | Ricalcola embedding dei file modificati  |
-| `gsd-qdrant-knowledge context <query>` | Cerca nella knowledge                    |
-| `gsd-qdrant-knowledge status`          | Stato collection, server, MCP server     |
-| `gsd-qdrant-knowledge delete <nome>`   | Elimina una collection                   |
-| `gsd-qdrant-knowledge migrate`         | Migra da vecchia installazione           |
-| `gsd-qdrant-knowledge uninstall`       | Rimuove artifact dal progetto            |
-| `gsd-qdrant-knowledge --version`       | Mostra versione                          |
+| `gsd-qdrant-knowledge setup [flags]`   | Setup project + initial indexing         |
+| `gsd-qdrant-knowledge sync`            | Re-embed modified files                  |
+| `gsd-qdrant-knowledge context <query>` | Semantic search in the knowledge base    |
+| `gsd-qdrant-knowledge status`          | Collection, server, and MCP status       |
+| `gsd-qdrant-knowledge delete <name>`   | Delete a collection                      |
+| `gsd-qdrant-knowledge migrate`         | Migrate from old installation            |
+| `gsd-qdrant-knowledge uninstall`       | Remove artifacts from the project        |
+| `gsd-qdrant-knowledge --version`       | Show version                             |
 
-**Esempio `status`:**
+**`status` example:**
 
 ```bash
 gsd-qdrant-knowledge status
@@ -268,7 +260,7 @@ Server:
 MCP Server: configured
 ```
 
-**Esempio `delete`:**
+**`delete` example:**
 
 ```bash
 gsd-qdrant-knowledge delete old_collection
@@ -276,46 +268,48 @@ gsd-qdrant-knowledge delete old_collection
 
 ### TurboQuant (Qdrant 1.18+)
 
-La quantizzazione TurboQuant è **abilitata di default**. Offre:
+TurboQuant quantization is **enabled by default**. It offers:
 
-- **~8x compression** vs F32 (doppia della scalar quantization)
-- **Recall 95,6%** (misurato su 39.853 punti, quasi invariata rispetto a F32)
-- **Velocità simile** alla scalar quantization
-- **Funziona con qualsiasi embedding model** (non serve distribuzione centrata)
+| Value     | Compression | Recall   |
+| --------- | ----------- | -------- |
+| `bits4`   | 8x          | 95.6%    |
+| `bits2`   | 16x         | 95.6%    |
+| `bits1_5` | 24x         | ~94.5%   |
+| `bits1`   | 32x         | ~93.0%   |
 
-Per disabilitare: `QDRANT_QUANTIZATION=none`
+To disable: `QDRANT_QUANTIZATION=none`
 
-> **Nota:** Abilitare TurboQuant su una collection esistente richiede un **full re-index**. Il tool lo fa automaticamente al prossimo sync.
+> **Note:** Enabling TurboQuant on an existing collection requires a **full re-index**. The tool does this automatically on the next sync.
 
-## Cache del modello embedding
+## Embedding model cache
 
-Il modello `bge-m3` (~1.4 GB) viene scaricato automaticamente durante `npm install` (postinstall hook) nella cache HuggingFace:
+The `bge-m3` model (~1.4 GB) is downloaded automatically during `npm install` (postinstall hook) in the HuggingFace cache:
 
 ```
 # Windows
-C:\Users\<Utente>\.cache\huggingface\hub\Xenova\bge-m3
+C:\Users\<User>\.cache\huggingface\hub\Xenova\bge-m3
 
 # macOS / Linux
 ~/.cache/huggingface/hub/Xenova/bge-m3
 ```
 
-Questo modello è **condiviso** con altri tool che usano `@xenova/transformers`. Non viene rimosso durante `gsd-qdrant-knowledge uninstall` — se vuoi liberare spazio, cancella manualmente la directory.
+This model is **shared** with other tools using `@xenova/transformers`. It is not removed during `gsd-qdrant-knowledge uninstall` — to free space, delete the directory manually.
 
-## Architettura
+## Architecture
 
 ```
-Sistema (installato una volta via npm):
+System (installed once via npm):
 ├── gsd-qdrant-knowledge  (CLI — bin entry)
 └── gsd-qdrant-mcp        (MCP server — bin entry)
 
-Progetto (config minimi, zero JS):
-├── .mcp.json             (configurazione MCP — punta al server)
-├── .git/hooks/post-commit (hook auto-sync)
+Project (minimal config, zero JS):
+├── .mcp.json             (MCP config — source of truth)
+├── .git/hooks/post-commit (auto-sync hook)
 └── .gsd/
-    ├── KNOWLEDGE.md       (istruzioni agent)
-    └── .qdrant-sync-state.json (stato sync locale)
+    ├── KNOWLEDGE.md       (agent instructions)
+    └── .qdrant-sync-state.json (local sync state)
 ```
 
 ---
 
-**Link utili:** [README](README.md) · [Changelog](CHANGELOG.md)
+**Useful links:** [README](README.md) · [Changelog](CHANGELOG.md)

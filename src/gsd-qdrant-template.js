@@ -281,20 +281,14 @@ class GSDKnowledgeSync {
 
       if (!namedVector) throw new Error(`Collection ${collectionName} exists without named vector ${this.vectorName}. Recreate it.`);
 
-      // Check if quantization needs upgrading (collection exists without turbo but turbo is enabled).
-      // Note: quantization mismatch warning is handled in setupProject, not here.
-      if (this.quantizationEnabled && existing?.config?.quantization_config && !existing.config.quantization_config.turbo) {
-        console.log(`[qdrant] Collection ${collectionName} exists without TurboQuant. Upgrading...`);
-        await this.client.deleteCollection(collectionName);
-        await this.client.createCollection(collectionName, collectionConfig);
-        console.log(`[qdrant] Collection ${collectionName} recreated with TurboQuant (${this.turboBits}). Full re-index required.`);
-
-        // Reset sync state to force full re-index
-        try {
-          await fs.mkdir(dirname(STATE_FILE), { recursive: true });
-          await fs.writeFile(STATE_FILE, JSON.stringify({ lastSync: null, indexed: {} }, null, 2));
-        } catch (_) {}
-        return;
+      // Collection exists — align quantization settings with the actual collection
+      // The collection itself becomes the source of truth when it already exists
+      const existingQuant = existing?.config?.quantization_config?.turbo;
+      if (existingQuant) {
+        this.quantizationEnabled = true;
+        this.turboBits = existingQuant.bits || 'bits4';
+      } else {
+        this.quantizationEnabled = false;
       }
 
       return;

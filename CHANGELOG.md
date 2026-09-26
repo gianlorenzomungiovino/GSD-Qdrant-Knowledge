@@ -1,5 +1,99 @@
 # Changelog
 
+## 2.4.0
+
+### Qdrant Client 1.19 upgrade
+
+- **Migrato da `@qdrant/js-client-rest` v1.7 a v1.19** — breaking change nel client, tutti i metodi di query aggiornati.
+- **`client.search()` → `client.query()` con wrapper `{ nearest }`** — la nuova API richiede esplicitamente `{ nearest: vector }` invece di passare il vettore come primo argomento.
+- **`searchPointGroups()` → `queryGroups()`** — rename del metodo per il grouping.
+- **`client.scroll()` API unchanged** — utilizzato per chunk cleanup e project listing.
+- **Breaking**: vecchi metodi `search()` e `searchPointGroups()` rimossi in v1.19 — il codice falliva con `TypeError` se non migrato.
+
+### Multi-collection targeting con `.mcp.json` come source of truth
+
+- **`.mcp.json` ora contiene TUTTE le env di configurazione**: `QDRANT_URL`, `COLLECTION_NAME`, `VECTOR_NAME`, `QDRANT_QUANTIZATION`, `QDRANT_TURBO_BITS`.
+- **`setup` è il comando di default CLI** — `gsd-qdrant-knowledge` senza argomenti esegue setup.
+- **`--collection <name>`** — cambia collection in `.mcp.json` senza reinstallare nulla. Non esegue sync (deve essere lanciato esplicitamente).
+- **`--force`** — forza re-setup completo + sync iniziale.
+- **Blocco su configurazione esistente**: se `.mcp.json` esiste già, il setup blocca con messaggio guida. Per cambiare collection: `setup --collection <name>`, per re-setup: `setup --force`.
+- **`sync` legge ora la configurazione da `.mcp.json`** — `QDRANT_TURBO_BITS` e `QDRANT_QUANTIZATION` vengono letti da `.mcp.json` se non passati come flag CLI.
+- **`status` legge da `.mcp.json`** — mostra configurazione CLI, MCP e stato collection.
+- **Fallback a default**: il tool funziona correttamente anche senza `.mcp.json` usando valori hardcoded.
+
+### TurboQuant values `bits1_5` e `bits1` supportati
+
+- **Prima**: solo `bits4` (8x) e `bits2` (16x) supportati.
+- **Ora**: `bits4` (8x), `bits2` (16x), `bits1_5` (24x), `bits1` (32x) — tutti i valori supportati da Qdrant TurboQuant.
+- **`--turbo-bits <value>`** — flag CLI per specificare la quantizzazione (es. `--turbo-bits bits1_5`).
+- **Compressione mostrata correttamente** nel log di setup/sync.
+
+### Added — Markdown chunking per file `.md` di documentazione
+
+- **Chunking semantic-aware**: i file `.md` grandi vengono divisi ai heading (`#`, `##`, `###`) invece di truncati.
+- **Chunk size**: 6000 caratteri, overlap 400 caratteri.
+- **Ogni chunk è un punto Qdrant separato** con `parentId` che punta al file sorgente, `chunkIndex`, `totalChunks`, `startLine`, `endLine`.
+- **`deleteOldChunks()` riutilizzato** per pulire chunk vecchi prima di re-indicizzare.
+- **`buildChunkedDocText()`** — testo embedding specifico per chunk .md con path, title, section, chunk position.
+- **`buildChunkedDocPayload()`** — payload con metadata file-level + chunk-level.
+- **`makeChunkPointId()` riutilizzato** — ID deterministici per chunk (stessa logica del code chunking).
+- **File < 6000 char**: nessun chunking, indicizzati come singolo punto (backward compatible).
+- **Troncamento 8000 char rimosso** — sostituito con chunking completo, zero perdita di dati.
+
+### Added — `delete` command per eliminare collection Qdrant
+
+- **`gsd-qdrant-knowledge delete --collection <name>`** — chiede conferma prima di eliminare tutti i punti della collection.
+- **Legge la collection da `.mcp.json`** se non specificata esplicitamente.
+
+### Improved — CLI e UX
+
+- **Output setup più pulito**: meno verbose, messaggi chiari su cosa viene fatto.
+- **`showStatus` unificato**: un comando per vedere configurazione CLI, MCP e stato collection.
+- **Configurazione flag per ogni comando**: `--qdrant-url`, `--collection`, `--turbo-bits`, `--quantization`, `--chunk-max`, `--chunk-overlap` supportati dove rilevante.
+- **Error message migliorate**: messaggi chiari su come risolvere problemi comuni (es. "Collection changed. Run `gsd-qdrant-knowledge sync` to re-index.").
+
+### Fixed — Quantization mismatch handling
+
+- **Prima**: il mismatch di quantizzazione veniva controllato in `ensureCollection` durante ogni sync → spam di log.
+- **Ora**: il controllo è spostato in `setupProject` — viene fatto solo durante il setup, non ad ogni sync.
+- **Messaggio chiaro**: se la collection esiste con quantizzazione diversa, viene mostrato un warning ma il sync continua.
+
+### Fixed — CLI `context` command broken with Qdrant 1.19
+
+- **Problema**: il comando `context` falliva con `Bad Request` a causa di chiamate Qdrant non compatibili con v1.19.
+- **Fix**: `searchPointGroups()` → `queryGroups()` con struttura `vector: { name, vector }` invece di `query: { nearest: { ... } }`.
+- **Import mancanti ripristinati**: `re-ranking.js`, `pattern-detection.js`, `related-concepts.js`, `related-docs.js` ora correttamente importati in `runContext()`.
+- **Grouping**: migrato da server-side (`group_by` in `queryGroups`) a client-side per compatibilità con Qdrant 1.19.1.
+- **Fallback collection**: `resolveCollectionName()` ora legge da `.mcp.json` → `process.env.COLLECTION_NAME` → errore chiaro.
+
+### Improved — CLI `context` table alignment
+
+- **Colonne dinamiche**: larghezza calcolata in base al contenuto reale di ogni risultato.
+- **Funzione `padRight()`**: allineamento ASCII preciso per tutte le colonne (File, Descrizione, Progetto, Tecnica).
+- **Header tradotto**: "Pattern rilevati" → "Detected patterns" per coerenza con documentazione in inglese.
+- **Risultati più leggibili**: tabella ora rispetta le dimensioni dei testi senza righe spezzate o spaziature irregolari.
+
+### Fixed — `setup --collection` scrive `QDRANT_TURBO_BITS` in `.mcp.json`
+
+- **Prima**: `setup --collection <name>` aggiornava solo `COLLECTION_NAME` in `.mcp.json`, lasciando `QDRANT_TURBO_BITS` al default `bits4`.
+- **Ora**: `setup --collection <name>` aggiorna `COLLECTION_NAME`, `QDRANT_QUANTIZATION` e `QDRANT_TURBO_BITS` da `.mcp.json`.
+- **`sync` legge `.mcp.json`**: `QDRANT_TURBO_BITS` e `QDRANT_QUANTIZATION` vengono letti da `.mcp.json` se non passati come flag CLI.
+
+### Removed — Dead code cleanup
+
+- **Rimosse chiamate a `findPackagePath` e `ensureQdrantRunning`** — funzioni eliminate in refactor precedenti ma ancora invocate.
+- **Rimosso `--vector`, `--embedding-model`, `--embedding-dimensions`** — flag non più necessari con l'architettura attuale.
+- **Rimosso `qdrant-process-manager.js`** — file fantasma che non era più usato (ghost file da v2.3.8).
+- **Unificato `.mcp.json` reading**: helper functions `readMcpConfig`, `resolveCollectionName`, `resolveQdrantUrl` sostituiscono letture manuali sparse.
+
+### Docs — CONFIG-REFERENCE.md (nuovo)
+
+- **Nuovo file di riferimento**: tutte le variabili d'ambiente, flag CLI, valori default e esempi in un unico file.
+- **Sezioni**: Configuration variables, CLI flags, MCP env vars, Examples, Troubleshooting.
+- **Setup.md aggiornato**: nuova documentazione su workflow multi-collection, `--collection`, `--force`, e gestione quantizzazione.
+
+---
+
 ## 2.3.8
 
 ### Added — Always-on whitelist docs as project context layer (Opzione 4: Sezioni Separate)
@@ -67,7 +161,7 @@
 
 ### Fixed — Knowledge instructions positioned after GSD intro paragraph
 
-- **`insertAfterIntro()` in `knowledge-instructions.js`**: le istruzioni auto-retrieve per l'agente GSD vengono inserite **subito dopo l'intro fissa** del template KNOWLEDGE.md (`"Agents read this before every unit..."`), invece di essere *appese in fondo* al file. La funzione usa un anchor testuale fisso invece di cercare heading `##`, evitando di spezzare blocchi custom di altri tool (GitNexus ha i propri `## Always Do`, `## Never Do`, ecc.). Fallback su "prima del primo `##`" per file non generati da GSD.
+- **`insertAfterIntro()` in `knowledge-instructions.js`**: le istruzioni auto-retrieve per l'agente GSD vengono inserite **subito dopo l'intro fissa** del template KNOWLEDGE.md (`"Agents read this before every unit..."`), invece di essere _appese in fondo_ al file. La funzione usa un anchor testuale fisso invece di cercare heading `##`, evitando di spezzare blocchi custom di altri tool (GitNexus ha i propri `## Always Do`, `## Never Do`, ecc.). Fallback su "prima del primo `##`" per file non generati da GSD.
 
 ### Fixed — Precise HTML-comment delimiters for Qdrant section
 

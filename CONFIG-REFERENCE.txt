@@ -56,22 +56,27 @@ bits1_5 (24x compression)        → space-critical, lower recall
 bits1 (32x compression)          → max compression, min recall
 
 ================================================================
-MCP SERVER (separate from CLI)
+MCP SERVER — .mcp.json (source of truth)
 ================================================================
 
-The MCP server reads variables from .mcp.json → env:
+The MCP server reads ALL variables from .mcp.json → env:
 
 "mcpServers": {
   "gsd-qdrant": {
-    "command": "...",
-    "args": ["--project", "/path/to/project"],
+    "command": "node",
+    "args": ["path/to/gsd-qdrant-mcp/index.js", "--project", "/path/to/project"],
     "env": {
       "QDRANT_URL": "http://localhost:6333",
       "COLLECTION_NAME": "gsd_memory",
-      "VECTOR_NAME": "bge-m3-1024"
+      "VECTOR_NAME": "bge-m3-1024",
+      "QDRANT_QUANTIZATION": "turbo",
+      "QDRANT_TURBO_BITS": "bits4"
     }
   }
 }
+
+.mcp.json is the source of truth. CLI flags override .mcp.json values only for the duration of the command.
+Only `setup` writes to .mcp.json. Other commands read from it.
 
 ================================================================
 CLI COMMANDS
@@ -87,11 +92,12 @@ uninstall           : Remove project artifacts
 --version           : Show version
 
 ================================================================
-CONFIGURATION PRIORITY (CLI only)
+CONFIGURATION PRIORITY
 ================================================================
 
-1. CLI flags (highest priority — no file needed)
-2. System environment variables (process.env)
-3. Hardcoded defaults (lowest priority)
+1. CLI flags (highest — override .mcp.json for command duration)
+2. .mcp.json env (source of truth for MCP server and fallback)
+3. System environment variables (process.env)
+4. Hardcoded defaults (lowest)
 
 Note: .env files are NOT read by the CLI. No dotenv dependency.

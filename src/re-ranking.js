@@ -347,21 +347,17 @@ function formatResultsForTable(rankedResults, topPatterns) {
       Array.isArray(arr) ? arr.map(item => typeof item === 'string' ? item : item.label) : []
     );
     if (allLabels.length > 0) {
-      header = '**Pattern rilevati:** ' + allLabels.join(', ') + '\n\n';
+      header = '**Detected patterns:** ' + allLabels.join(', ') + '\n\n';
     }
   } catch (_) { /* non-fatal — proceed without header */ }
 
-  // ── Table: File | Descrizione | Progetto | Tecnica ────────────────────
-  let table = '| File | Descrizione | Progetto | Tecnica |\n';
-  table += '|------|-----------|----------|---------|\n';
-
+  // ── Build rows first, then compute column widths ───────────────────
+  const rows = [];
   try {
-    if (!rankedResults || !Array.isArray(rankedResults)) {
-      table += '| — | — | — | — |\n';
-    } else {
+    if (rankedResults && Array.isArray(rankedResults)) {
       for (const result of rankedResults) {
         if (!result) {
-          table += '| — | — | — | — |\n';
+          rows.push({ file: '—', desc: '—', project: '—', technique: '—', fileLink: '—' });
           continue;
         }
 
@@ -383,10 +379,32 @@ function formatResultsForTable(rankedResults, topPatterns) {
         const language = result.language || '';
         const technique = language ? `${type}/${language}` : type;
 
-        table += `| ${fileLink} | ${desc} | ${project} | ${technique} |\n`;
+        rows.push({ file: source, desc, project, technique, fileLink });
       }
     }
-  } catch (_) { /* non-fatal — table already has header */ }
+  } catch (_) { /* non-fatal — rows may be partial */ }
+
+  // ── Compute column widths from content ─────────────────────────────
+  const colWidths = { file: 5, desc: 11, project: 9, technique: 9 };
+  for (const row of rows) {
+    const fileLen = row.fileLink.length;
+    const descLen = row.desc.length;
+    const projectLen = row.project.length;
+    const techniqueLen = row.technique.length;
+    colWidths.file = Math.max(colWidths.file, fileLen);
+    colWidths.desc = Math.max(colWidths.desc, descLen);
+    colWidths.project = Math.max(colWidths.project, projectLen);
+    colWidths.technique = Math.max(colWidths.technique, techniqueLen);
+  }
+
+  // ── Render table with aligned columns ──────────────────────────────
+  const sep = (w) => '-'.repeat(Math.max(w, 1));
+  let table = `| ${padRight('File', colWidths.file)} | ${padRight('Descrizione', colWidths.desc)} | ${padRight('Progetto', colWidths.project)} | ${padRight('Tecnica', colWidths.technique)} |\n`;
+  table += `| ${sep(colWidths.file)} | ${sep(colWidths.desc)} | ${sep(colWidths.project)} | ${sep(colWidths.technique)} |\n`;
+
+  for (const row of rows) {
+    table += `| ${padRight(row.fileLink, colWidths.file)} | ${padRight(row.desc, colWidths.desc)} | ${padRight(row.project, colWidths.project)} | ${padRight(row.technique, colWidths.technique)} |\n`;
+  }
 
   table += '\n';
 
@@ -395,6 +413,11 @@ function formatResultsForTable(rankedResults, topPatterns) {
   let footers = '';
 
   return { header, table, footers };
+}
+
+function padRight(str, width) {
+  const s = String(str);
+  return s.length >= width ? s : s + ' '.repeat(width - s.length);
 }
 
 /**
