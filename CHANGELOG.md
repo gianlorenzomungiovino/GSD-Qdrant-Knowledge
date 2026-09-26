@@ -2,13 +2,17 @@
 
 ## 2.4.0
 
+**Major release: Qdrant 1.19 migration, multi-collection targeting, markdown chunking, and CLI improvements**
+
 ### Qdrant Client 1.19 upgrade
 
 - **Migrato da `@qdrant/js-client-rest` v1.7 a v1.19** — breaking change nel client, tutti i metodi di query aggiornati.
-- **`client.search()` → `client.query()` con wrapper `{ nearest }`** — la nuova API richiede esplicitamente `{ nearest: vector }` invece di passare il vettore come primo argomento.
-- **`searchPointGroups()` → `queryGroups()`** — rename del metodo per il grouping.
+- **`client.search()` → `client.query()`** — nuova API richiede `nearest: { vector: { name, vector } }` (la struttura `query: vector` + `using` non è supportata in Qdrant 1.19.1).
+- **Return type differente**: `client.query()` ritorna `{ points: [...] }` (non array diretto).
+- **`searchPointGroups()` → `queryGroups()`** — rename del metodo per il grouping (usato in CLI `context`).
 - **`client.scroll()` API unchanged** — utilizzato per chunk cleanup e project listing.
 - **Breaking**: vecchi metodi `search()` e `searchPointGroups()` rimossi in v1.19 — il codice falliva con `TypeError` se non migrato.
+- **Files updated**: `gsd-qdrant-mcp/index.js`, `gsd-qdrant-template.js`, `related-docs.js`, `related-concepts.js`, `cli.js`.
 
 ### Multi-collection targeting con `.mcp.json` come source of truth
 
@@ -19,6 +23,9 @@
 - **Blocco su configurazione esistente**: se `.mcp.json` esiste già, il setup blocca con messaggio guida. Per cambiare collection: `setup --collection <name>`, per re-setup: `setup --force`.
 - **`sync` legge ora la configurazione da `.mcp.json`** — `QDRANT_TURBO_BITS` e `QDRANT_QUANTIZATION` vengono letti da `.mcp.json` se non passati come flag CLI.
 - **`status` legge da `.mcp.json`** — mostra configurazione CLI, MCP e stato collection.
+- **`delete` command** — elimina una collection dal server Qdrant (con conferma).
+- **`uninstall`** — rimuove artefatti dal progetto (hook, `.mcp.json`, istruzioni KNOWLEDGE.md).
+- **Server Qdrant**: il tool supporta multiple collection sullo stesso server — ogni progetto punta alla propria collection via `.mcp.json`.
 - **Fallback a default**: il tool funziona correttamente anche senza `.mcp.json` usando valori hardcoded.
 
 ### TurboQuant values `bits1_5` e `bits1` supportati
@@ -48,36 +55,18 @@
 ### Improved — CLI e UX
 
 - **Output setup più pulito**: meno verbose, messaggi chiari su cosa viene fatto.
-- **`showStatus` unificato**: un comando per vedere configurazione CLI, MCP e stato collection.
+- **`status` unificato**: un comando per vedere configurazione CLI, MCP e stato collection (punti, vettori, distanza, quantizzazione, segments).
 - **Configurazione flag per ogni comando**: `--qdrant-url`, `--collection`, `--turbo-bits`, `--quantization`, `--chunk-max`, `--chunk-overlap` supportati dove rilevante.
 - **Error message migliorate**: messaggi chiari su come risolvere problemi comuni (es. "Collection changed. Run `gsd-qdrant-knowledge sync` to re-index.").
+- **Quantization mismatch**: controllo spostato da ogni sync al solo setup — spam di log rimosso, warning chiaro se la collection ha quantizzazione diversa.
 
-### Fixed — Quantization mismatch handling
+### Fixed — CLI `context` command (Qdrant 1.19 + UX)
 
-- **Prima**: il mismatch di quantizzazione veniva controllato in `ensureCollection` durante ogni sync → spam di log.
-- **Ora**: il controllo è spostato in `setupProject` — viene fatto solo durante il setup, non ad ogni sync.
-- **Messaggio chiaro**: se la collection esiste con quantizzazione diversa, viene mostrato un warning ma il sync continua.
-
-### Fixed — CLI `context` command broken with Qdrant 1.19
-
-- **Problema**: il comando `context` falliva con `Bad Request` a causa di chiamate Qdrant non compatibili con v1.19.
-- **Fix**: `searchPointGroups()` → `queryGroups()` con struttura `vector: { name, vector }` invece di `query: { nearest: { ... } }`.
+- **Qdrant 1.19 compatibility**: `searchPointGroups()` → `queryGroups()` con struttura `vector: { name, vector }`.
 - **Import mancanti ripristinati**: `re-ranking.js`, `pattern-detection.js`, `related-concepts.js`, `related-docs.js` ora correttamente importati in `runContext()`.
 - **Grouping**: migrato da server-side (`group_by` in `queryGroups`) a client-side per compatibilità con Qdrant 1.19.1.
 - **Fallback collection**: `resolveCollectionName()` ora legge da `.mcp.json` → `process.env.COLLECTION_NAME` → errore chiaro.
-
-### Improved — CLI `context` table alignment
-
-- **Colonne dinamiche**: larghezza calcolata in base al contenuto reale di ogni risultato.
-- **Funzione `padRight()`**: allineamento ASCII preciso per tutte le colonne (File, Descrizione, Progetto, Tecnica).
-- **Header tradotto**: "Pattern rilevati" → "Detected patterns" per coerenza con documentazione in inglese.
-- **Risultati più leggibili**: tabella ora rispetta le dimensioni dei testi senza righe spezzate o spaziature irregolari.
-
-### Fixed — `setup --collection` scrive `QDRANT_TURBO_BITS` in `.mcp.json`
-
-- **Prima**: `setup --collection <name>` aggiornava solo `COLLECTION_NAME` in `.mcp.json`, lasciando `QDRANT_TURBO_BITS` al default `bits4`.
-- **Ora**: `setup --collection <name>` aggiorna `COLLECTION_NAME`, `QDRANT_QUANTIZATION` e `QDRANT_TURBO_BITS` da `.mcp.json`.
-- **`sync` legge `.mcp.json`**: `QDRANT_TURBO_BITS` e `QDRANT_QUANTIZATION` vengono letti da `.mcp.json` se non passati come flag CLI.
+- **Table alignment**: colonne dinamiche con `padRight()`, header in inglese ("Detected patterns"), spaziatura precisa per File, Descrizione, Progetto, Tecnica.
 
 ### Removed — Dead code cleanup
 

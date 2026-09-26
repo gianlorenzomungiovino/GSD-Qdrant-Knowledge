@@ -71,7 +71,9 @@ async function findRelatedDocs(sync, collectionName, rankedResults, options = {}
   let hits;
   try {
     const searchResult = await sync.client.query(collectionName, {
-      query: { nearest: { name: vectorName, vector } },
+      nearest: {
+        vector: { name: vectorName, vector },
+      },
       limit: Math.max(limit * 3, 15),
       with_payload: true,
       with_vector: false,

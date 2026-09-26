@@ -28,17 +28,25 @@ function getSiblingStem(source) {
 
 function parseArgs(argv) {
   const args = {};
-  for (let i = 0; i < argv.length; i++) {
+  // Handle quoted arguments (e.g., --project "D:\path\with spaces")
+  let i = 0;
+  while (i < argv.length) {
     if (argv[i].startsWith('--')) {
       const key = argv[i].slice(2);
-      const next = argv[i + 1];
-      if (next && !next.startsWith('--')) {
-        args[key] = next;
+      // Check if next arg is a value (not another flag)
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+        let value = argv[i + 1];
+        // Strip surrounding quotes if present
+        if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+          value = value.slice(1, -1);
+        }
+        args[key] = value;
         i++;
       } else {
         args[key] = true;
       }
     }
+    i++;
   }
   return args;
 }
@@ -47,7 +55,18 @@ function parseArgs(argv) {
 
 function resolveConfig() {
   const cliArgs = parseArgs(process.argv.slice(2));
-  const projectRoot = cliArgs['project'] || process.cwd();
+  let projectRoot = cliArgs['project'] || process.cwd();
+
+  // Normalize Windows paths: ensure proper backslash handling
+  // The --project arg may come with escaped backslashes from shell
+  if (process.platform === 'win32' && projectRoot) {
+    // Normalize: replace forward slashes with backslashes
+    projectRoot = projectRoot.replace(/\//g, path.win32.sep);
+    // Ensure it starts with a drive letter
+    if (!/^[A-Z]:/i.test(projectRoot)) {
+      projectRoot = path.resolve(projectRoot);
+    }
+  }
 
   // Read from .mcp.json if available
   const mcpJsonPath = path.join(projectRoot, '.mcp.json');
@@ -178,7 +197,9 @@ function createMcpServer() {
         let hits = [];
         try {
           const rawHits = await sync.client.query(CONFIG.collectionName, {
-            query: { nearest: { name: CONFIG.vectorName, vector } },
+            nearest: {
+              vector: { name: CONFIG.vectorName, vector },
+            },
             limit: LIMIT * 2,
             with_payload: true,
             with_vector: false,
@@ -310,7 +331,9 @@ function createMcpServer() {
         try {
           const queryVector = await sync.embedText(task);
           const docHits = await sync.client.query(CONFIG.collectionName, {
-            query: { nearest: { name: CONFIG.vectorName, vector: queryVector } },
+            nearest: {
+              vector: { name: CONFIG.vectorName, vector: queryVector },
+            },
             limit: 10,
             with_payload: true,
             with_vector: false,

@@ -259,7 +259,9 @@ async function findRelatedConcepts(sync, collectionName, query, rankedResults, o
   let secondaryHits;
   try {
     const secondaryResult = await sync.client.query(collectionName, {
-      query: { nearest: { name: vectorName, vector } },
+      nearest: {
+        vector: { name: vectorName, vector },
+      },
       limit: Math.max(limit * 2, 30), // prefetch-style: get more candidates
       with_payload: true,
       with_vector: false,

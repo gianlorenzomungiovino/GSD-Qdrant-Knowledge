@@ -99,7 +99,7 @@ function extractFilters(query, searchType) {
     'java': /\b(java|\.java)\b/,
     'cpp': /(?<!\w)(c\+\+|cpp|\.cpp|\.cc)(?!\+)/,
     'c#': /c#|c\#|\.cs(?![a-zA-Z0-9_])/,
-    'c': /\bc(?!\+|#)|\.c\b/,
+    'c': /\bc\b|\.c\b/,
     'ruby': /\b(ruby|rb|\.rb)\b/,
     'php': /\b(php|\.php)\b/,
     'html': /\b(html|\.html|\.htm)\b/,
