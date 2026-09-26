@@ -197,9 +197,8 @@ function createMcpServer() {
         let hits = [];
         try {
           const rawHits = await sync.client.query(CONFIG.collectionName, {
-            nearest: {
-              vector: { name: CONFIG.vectorName, vector },
-            },
+            query: vector,
+            using: CONFIG.vectorName,
             limit: LIMIT * 2,
             with_payload: true,
             with_vector: false,
@@ -331,9 +330,8 @@ function createMcpServer() {
         try {
           const queryVector = await sync.embedText(task);
           const docHits = await sync.client.query(CONFIG.collectionName, {
-            nearest: {
-              vector: { name: CONFIG.vectorName, vector: queryVector },
-            },
+            query: queryVector,
+            using: CONFIG.vectorName,
             limit: 10,
             with_payload: true,
             with_vector: false,

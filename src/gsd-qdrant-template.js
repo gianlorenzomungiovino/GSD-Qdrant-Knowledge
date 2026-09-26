@@ -531,14 +531,12 @@ class GSDKnowledgeSync {
     try {
       const prefetchResult = await this.client.query(this.collectionName, {
         prefetch: {
-          nearest: {
-            vector: { name: this.vectorName, vector },
-            limit: prefetchLimit,
-          },
+          query: vector,
+          using: this.vectorName,
+          limit: prefetchLimit,
         },
-        nearest: {
-          vector: { name: this.vectorName, vector },
-        },
+        query: vector,
+        using: this.vectorName,
         limit: Math.min(limit * 2, prefetchLimit),
         with_payload: true,
         with_vector: false,
@@ -550,9 +548,8 @@ class GSDKnowledgeSync {
         console.warn('[qdrant] prefetch not supported, falling back to search');
       }
       const fallbackResult = await this.client.query(this.collectionName, {
-        nearest: {
-          vector: { name: this.vectorName, vector },
-        },
+        query: vector,
+        using: this.vectorName,
         limit: prefetchLimit,
         with_payload: true,
         with_vector: false,
