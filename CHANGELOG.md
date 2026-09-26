@@ -7,7 +7,7 @@
 ### Qdrant Client 1.19 upgrade
 
 - **Migrato da `@qdrant/js-client-rest` v1.7 a v1.19** — breaking change nel client, tutti i metodi di query aggiornati.
-- **`client.search()` → `client.query()`** — nuova API richiede `nearest: { vector: { name, vector } }` (la struttura `query: vector` + `using` non è supportata in Qdrant 1.19.1).
+- **`client.search()` → `client.query()`** — nuova API richiede `query: vector, using: vectorName`. La struttura `nearest: { vector: { name, vector } }` viene ignorata dal server Qdrant 1.19 (causava risultati casuali con score=1.0). `client.queryGroups()` usa invece `vector: { name, vector }` (sintassi diversa).
 - **Return type differente**: `client.query()` ritorna `{ points: [...] }` (non array diretto).
 - **`searchPointGroups()` → `queryGroups()`** — rename del metodo per il grouping (usato in CLI `context`).
 - **`client.scroll()` API unchanged** — utilizzato per chunk cleanup e project listing.
