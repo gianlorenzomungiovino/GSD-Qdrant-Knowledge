@@ -5,6 +5,8 @@ const { promises: fs, existsSync } = require('fs');
 const { join, basename, extname, relative, dirname, resolve } = require('path');
 const crypto = require('crypto');
 const { calculateCompositeScore } = require('./re-ranking');
+// Boundary-true splitting lives in the pure module src/chunk-splitter.js (S02-T3, D012).
+const { splitCodeContent, splitMarkdownContent } = require('./chunk-splitter');
 
 const QDRANT_URL = process.env.QDRANT_URL || 'http://localhost:6333';
 
@@ -40,15 +42,20 @@ const CROSS_PROJECT_GSD_FILES = new Set([
   'ROADMAP.md',       // Architecture vision, slice dependencies, demo milestones
   'CONTEXT.md',       // Milestone brief — scope, goals, constraints from discussion
   'UAT.md',           // Verified test cases — reusable patterns and edge cases
-  'ASSESSMENT.md',    // Roadmap reassessment — strategic decisions after slice completion
+  'ASSESSMENT.md',    // Slice UAT acceptance record (run-uat writes this suffix in current GSD)
   'RESEARCH.md',      // Research findings — library comparisons, architecture analysis
   'CONTEXT-DRAFT.md', // Draft context — incremental planning artifacts
   'CODEBASE.md',      // Codebase map — structured file index for cross-project navigation
   'VISION.md',        // Project vision, principles, what's accepted/rejected
-  'CHANGELOG.md'      // Release history — version tracking, feature evolution
+  'CHANGELOG.md',     // Release history — version tracking, feature evolution
+  'SUMMARY.md',       // What was actually built — decisions, patterns, limitations (slice+task scope)
+  'ROADMAP-ASSESSMENT.md' // Milestone reassessment — why the strategy changed after a slice
 ]);
 
-// Files managed by GSD locally - exclude from Qdrant to avoid duplicate context
+// Files managed by GSD locally - never indexed for Qdrant to avoid duplicate context
+// (GSD itself injects them per-project). Honored by walkProjectDocs so a root-level
+// copy (PROJECT.md, DECISIONS.md, STATE.md...) is not embedded; ordinary project docs
+// (README.md, docs/*.md, CHANGELOG.md...) ARE indexed via walkProjectDocs.
 const GSD_PROJECT_FILES = new Set([
   'STATE.md',
   'REQUIREMENTS.md',
@@ -68,7 +75,7 @@ class GSDKnowledgeSync {
       QDRANT_QUANTIZATION: options.QDRANT_QUANTIZATION !== undefined ? options.QDRANT_QUANTIZATION : (process.env.QDRANT_QUANTIZATION || 'turbo'),
       QDRANT_TURBO_BITS: options.QDRANT_TURBO_BITS || process.env.QDRANT_TURBO_BITS || 'bits4',
       QDRANT_CHUNK_MAX: options.QDRANT_CHUNK_MAX || process.env.QDRANT_CHUNK_MAX || '1500',
-      QDRANT_CHUNK_OVERLAP: options.QDRANT_CHUNK_OVERLAP || process.env.QDRANT_CHUNK_OVERLAP || '200',
+      QDRANT_CHUNK_OVERLAP: options.QDRANT_CHUNK_OVERLAP || process.env.QDRANT_CHUNK_OVERLAP || '0', // guard lines at forced edges only (R004)
     };
 
     this.client = new QdrantClient({ url: cfg.QDRANT_URL });
@@ -87,104 +94,24 @@ class GSDKnowledgeSync {
   }
 
   /**
-   * Chunk markdown files by heading hierarchy.
-   * Best practices for .md embedding: 5000-8000 chars per chunk, 300-500 overlap.
-   * Splits at heading boundaries (# ## ###) to preserve semantic structure.
+   * Chunk markdown at true heading boundaries — THIN DELEGATE to src/chunk-splitter.js.
+   * The pure module (D012: same decomposition precedent as chunk-expander.js) owns the
+   * splitting decision so boundary logic is testable without this class; this shim keeps
+   * the call-site signature. The third parameter is now GUARD LINES (R004: default 0)
+   * applied ONLY at forced edges — not character overlap. Returned records carry
+   * splitStrategy/endBoundary so the Qdrant payload can record the split decision (R006).
+   * Body deliberately never touches `this` — it must work as a bare prototype call.
    */
-  chunkMarkdownContent(content, maxChars = 6000, overlapChars = 400) {
-    const chunks = [];
-    const lines = content.split('\n');
-    
-    // Find heading positions (lines starting with #)
-    const headingPositions = [];
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (/^#{1,6}\s+/.test(line.trim())) {
-        headingPositions.push({ lineIndex: i, charPos: this.charPositionAtLine(lines, i), text: line.trim() });
-      }
-    }
-
-    // Small files: no need to split
-    if (content.length <= maxChars) {
-      return [{ content, startLine: 1, endLine: this.countLines(content), fullContent: true }];
-    }
-
-    // Build chunks by splitting at heading boundaries
-    let pos = 0;
-    let chunkIdx = 0;
-    
-    while (pos < content.length) {
-      const remaining = content.slice(pos);
-      
-      if (remaining.length <= maxChars) {
-        // Last chunk — take everything left
-        chunks.push({ 
-          content: remaining, 
-          startLine: this.lineNumberAtChar(content, pos),
-          endLine: this.countLines(remaining),
-          fullContent: false 
-        });
-        break;
-      }
-
-      // Try to find a heading boundary within the next maxChars range.
-      // Look for headings between 40% and 85% of current chunk size.
-      const searchStart = Math.floor(pos + maxChars * 0.4);
-      const searchEnd = Math.min(pos + Math.floor(maxChars * 0.85), content.length - overlapChars);
-
-      let bestHeadingIdx = null;
-      let bestHeadingDist = Infinity;
-      
-      for (const hp of headingPositions) {
-        if (hp.charPos < searchStart || hp.charPos > searchEnd) continue;
-        
-        // Prefer headings that are close to the middle of our range
-        const midPoint = Math.floor((searchStart + searchEnd) / 2);
-        const distFromMid = Math.abs(hp.charPos - midPoint);
-        
-        if (distFromMid < bestHeadingDist) {
-          bestHeadingIdx = hp;
-          bestHeadingDist = distFromMid;
-        }
-      }
-
-      let splitAt;
-      
-      if (bestHeadingIdx !== null) {
-        // Use the heading — but include a few lines before it for context
-        const ctxLinesBefore = Math.min(3, bestHeadingIdx.lineIndex);
-        splitAt = this.charPositionAtLine(lines, bestHeadingIdx.lineIndex - ctxLinesBefore);
-      } else {
-        // No heading found in range — hard cut at maxChars * 0.85 to leave room for overlap
-        splitAt = pos + Math.floor(maxChars * 0.85);
-        
-        // Try to break at a newline near the cut point
-        const afterCut = content.slice(splitAt, splitAt + 100);
-        const newLineIdx = afterCut.indexOf('\n');
-        if (newLineIdx > 0 && newLineIdx < 50) {
-          splitAt += newLineIdx;
-        } else {
-          const prevNewline = content.lastIndexOf('\n', splitAt - 1);
-          if (prevNewline > pos + maxChars * 0.5) {
-            splitAt = prevNewline;
-          }
-        }
-      }
-
-      chunks.push({ 
-        content: content.slice(pos, splitAt), 
-        startLine: this.lineNumberAtChar(content, pos),
-        endLine: this.lineNumberAtChar(content, splitAt),
-        fullContent: false 
-      });
-      
-      // Move position forward with overlap
-      pos = splitAt - overlapChars;
-      if (pos < splitAt - maxChars) pos = splitAt - maxChars; // Ensure forward progress
-      chunkIdx++;
-    }
-
-    return chunks;
+  chunkMarkdownContent(content, maxChars = 6000, overlapChars = 0) {
+    const records = splitMarkdownContent(content, { maxChars, overlapLines: overlapChars });
+    return records.map((chunk) => ({
+      content: chunk.content,
+      startLine: chunk.startLine,
+      endLine: chunk.endLine,
+      fullContent: chunk.fullContent,
+      splitStrategy: chunk.splitStrategy,
+      endBoundary: chunk.endBoundary,
+    }));
   }
 
   /** Build embedding text for a markdown chunk */
@@ -224,6 +151,10 @@ class GSDKnowledgeSync {
       // Line range within original file
       startLine: chunkData.startLine,
       endLine: chunkData.endLine,
+      
+      // Split decision (R006): HOW this chunk was produced and where it ends
+      split_strategy: chunkData.splitStrategy,
+      end_boundary: chunkData.endBoundary,
       
       // Content — only this chunk's content
       content: chunkData.content,
@@ -365,14 +296,18 @@ class GSDKnowledgeSync {
       collectionEmpty = true;
     }
 
-    const mdFiles = hasGsdDir ? await this.walkGsd(gsdDir) : [];
+    const gsdMdFiles = hasGsdDir ? await this.walkGsd(gsdDir) : [];
+    // ALL project .md outside .gsd/ (recursively — docs/ and nested folders included):
+    // agent-facing documentation is exactly what retrieval should enrich context with.
+    const projectMdFiles = await this.walkProjectDocs(PROJECT_ROOT);
+    const mdFiles = gsdMdFiles.concat(projectMdFiles);
     const codeFiles = await this.walkProjectCode(PROJECT_ROOT);
     
     console.log(`📄 Found ${mdFiles.length} documentation files to index`);
     console.log(`💻 Found ${codeFiles.length} code files to index`);
     
     // First, build the document reference index (for finding related docs)
-    const docIndex = hasGsdDir ? await this.buildDocReferenceIndex(gsdDir) : [];
+    const docIndex = await this.buildDocReferenceIndex(mdFiles);
     
     const seenIds = new Set();
     let updated = 0;
@@ -410,6 +345,15 @@ class GSDKnowledgeSync {
     for (const filePath of mdFiles) {
       docFileIndex += 1;
       const content = await fs.readFile(filePath, 'utf8');
+      // Guards: legal boilerplate and near-empty stubs carry no embeddable knowledge.
+      if (basename(filePath).toUpperCase().startsWith('LICENSE')) {
+        console.log(`[sync] doc skip (license boilerplate): ${this.toProjectRelative(filePath)}`);
+        continue;
+      }
+      if (content.trim().length < 100) {
+        console.log(`[sync] doc skip (stub <100 chars): ${this.toProjectRelative(filePath)}`);
+        continue;
+      }
       const relPath = this.toProjectRelative(filePath);
       const id = this.makePointId('doc', relPath);
       const hash = this.hashContent(content);
@@ -427,8 +371,10 @@ class GSDKnowledgeSync {
       await this.deleteOldChunks(id, relPath);
       
       // Chunk the file and index each chunk as a separate point
-      const chunks = this.chunkMarkdownContent(content, 6000, 400);
+      const chunks = this.chunkMarkdownContent(content, 6000, 0);
       console.log(`[sync] doc chunks ${chunks.length} for ${relPath}`);
+      const docForcedCuts = chunks.filter((c) => c.endBoundary === 'forced').length;
+      if (docForcedCuts > 0) console.log(`[sync] forced-cuts ${docForcedCuts} for ${relPath}`);
       
       for (let i = 0; i < chunks.length; i++) {
         const chunkId = this.makeChunkPointId(id, i);
@@ -452,7 +398,7 @@ class GSDKnowledgeSync {
     // Index code files — chunk into multiple points per file for better semantic granularity.
     // Each chunk gets its own Qdrant point with parentId linking back to the source file.
     const CHUNK_MAX_CHARS = parseInt(process.env.QDRANT_CHUNK_MAX || '1500', 10);
-    const CHUNK_OVERLAP_CHARS = parseInt(process.env.QDRANT_CHUNK_OVERLAP || '200', 10);
+    const CHUNK_GUARD_LINES = parseInt(process.env.QDRANT_CHUNK_OVERLAP || '0', 10); // guard LINES, forced edges only
 
     for (const filePath of codeFiles) {
       fileIndex += 1;
@@ -476,8 +422,10 @@ class GSDKnowledgeSync {
       // Chunk the file and index each chunk as a separate point.
       // Qdrant requires integer or UUID IDs — we derive numeric chunk IDs by hashing
       // (parentId, chunkIndex) to ensure uniqueness while keeping traceability.
-      const chunks = this.chunkFileContent(content, CHUNK_MAX_CHARS, CHUNK_OVERLAP_CHARS);
+      const chunks = this.chunkFileContent(content, CHUNK_MAX_CHARS, CHUNK_GUARD_LINES);
       console.log(`[sync] chunks ${chunks.length} for ${relPath}`);
+      const forcedCuts = chunks.filter((c) => c.endBoundary === 'forced').length;
+      if (forcedCuts > 0) console.log(`[sync] forced-cuts ${forcedCuts} for ${relPath}`);
       
       for (let i = 0; i < chunks.length; i++) {
         const chunkId = this.makeChunkPointId(parentId, i);
@@ -694,6 +642,22 @@ class GSDKnowledgeSync {
     }
     return files;
   }
+  // Recursively collect ALL .md files outside .gsd/ — nested folders (docs/, notes/...)
+  // included. EXCLUDED_DIRS also prunes .gsd itself, so this walk never overlaps
+  // walkGsd(); LICENSE boilerplate and tiny stubs are filtered at index time.
+  async walkProjectDocs(dir) {
+    const files = [];
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        if (EXCLUDED_DIRS.has(entry.name)) continue;
+        files.push(...await this.walkProjectDocs(join(dir, entry.name)));
+      } else if (entry.isFile() && entry.name.endsWith('.md')) {
+        if (GSD_PROJECT_FILES.has(entry.name)) continue;
+        files.push(join(dir, entry.name));
+      }
+    }
+    return files;
+  }
   async walkProjectCode(dir) {
     const files = [];
     for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
@@ -712,19 +676,16 @@ class GSDKnowledgeSync {
       }
       const ext = extname(entry.name).toLowerCase();
       if (EXCLUDED_FILE_EXTENSIONS.has(ext) || !CODE_EXTENSIONS.has(ext)) continue;
-      
-      // Also skip GSD project files found in project root
-      if (entry.name.endsWith('.md') && !this.shouldIndexGsdFile(entry.name)) {
-        continue;
-      }
-      
+      // .md never reaches here: project documentation is walked separately
+      // by walkProjectDocs and indexed through the doc pipeline (chunked,
+      // doc-class payload), never as code payloads.
       files.push(fullPath);
     }
     return files;
   }
-  async buildDocReferenceIndex(gsdDir) {
+  async buildDocReferenceIndex(mdFiles) {
     const allDocs = [];
-    for (const filePath of await this.walkGsd(gsdDir)) {
+    for (const filePath of mdFiles) {
       const content = await fs.readFile(filePath, 'utf8');
       const relPath = this.toProjectRelative(filePath);
       const title = this.extractMetadata(filePath, content).title || basename(filePath);
@@ -735,14 +696,6 @@ class GSDKnowledgeSync {
     return allDocs;
   }
   
-  /**
-   * Check if a .md file should be indexed in Qdrant
-   * GSD project files are managed locally - Qdrant is for cross-project sharing only
-   */
-  shouldIndexGsdFile(filePath) {
-    const basename = filePath.split(/[/\\]/).pop();
-    return !GSD_PROJECT_FILES.has(basename);
-  }
   findRelatedDocsForCode(codeRelPath, codeContent, docIndex) {
     const codeIds = new Set(this.extractGsdIds(codeRelPath, codeContent));
     const lowerPath = codeRelPath.toLowerCase();
@@ -1127,117 +1080,21 @@ class GSDKnowledgeSync {
   }
 
   /**
-   * Split file content into overlapping chunks for better semantic granularity.
-   * 
-   * Strategy: try to split at logical boundaries (function/class declarations) first.
-   * If no good boundary is found within range, hard-cut at maxChars.
-   * Overlap preserves context between adjacent chunks (e.g., a function calling another).
+   * Split file content at true declaration boundaries (brace-depth for js-like,
+   * indentation for python, labels for bat) — THIN DELEGATE to src/chunk-splitter.js.
+   * Same contract as the markdown delegate above: third parameter = GUARD LINES at
+   * forced edges (default 0), records carry splitStrategy/endBoundary, no `this`.
    */
-  chunkFileContent(content, maxChars = 1500, overlapChars = 200) {
-    const chunks = [];
-
-    // Small files: no need to split
-    if (content.length <= maxChars) {
-      return [{ content, startLine: 1, endLine: this.countLines(content), fullContent: true }];
-    }
-
-    // Find logical boundaries — positions where functions/classes/methods begin.
-    // We look for lines that start with function/class/const=arrow/export patterns.
-    const boundaryPositions = [];
-    const lines = content.split('\n');
-    
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      // Match: export async function, class Name, const name = (... =>, method(
-      if (/^(export\s+)?(?:async\s+)?function\b/.test(line) ||
-          /^class\b[A-Za-z_$]/.test(line) ||
-          /^(const|let|var)\s+[A-Za-z_]\w*\s*=\s*(?:async\s+)?\(/.test(line)) {
-        boundaryPositions.push({ lineIndex: i, charPos: this.charPositionAtLine(lines, i), text: line });
-      }
-    }
-
-    // Build chunks by splitting at boundaries when possible
-    let pos = 0;       // current character position in content
-    let chunkIdx = 0;
-    
-    while (pos < content.length) {
-      const remaining = content.slice(pos);
-      
-      if (remaining.length <= maxChars) {
-        // Last chunk — take everything left
-        chunks.push({ 
-          content: remaining, 
-          startLine: this.lineNumberAtChar(content, pos),
-          endLine: this.countLines(remaining),
-          fullContent: false 
-        });
-        break;
-      }
-
-      // Try to find a good boundary within the next maxChars range.
-      // Look for boundaries between 50% and 90% of current chunk size to avoid tiny chunks.
-      const searchStart = Math.floor(pos + maxChars * 0.4);
-      const searchEnd = Math.min(pos + Math.floor(maxChars * 0.85), content.length - overlapChars);
-
-      let bestBoundaryIdx = null;
-      let bestBoundaryDist = Infinity;
-      
-      for (const bp of boundaryPositions) {
-        if (bp.charPos < searchStart || bp.charPos > searchEnd) continue;
-        
-        // Prefer boundaries that are close to the middle of our range
-        const midPoint = Math.floor((searchStart + searchEnd) / 2);
-        const distFromMid = Math.abs(bp.charPos - midPoint);
-        
-        if (distFromMid < bestBoundaryDist) {
-          bestBoundaryIdx = bp;
-          bestBoundaryDist = distFromMid;
-        }
-      }
-
-      let splitAt;
-      
-      if (bestBoundaryIdx !== null && bestBoundaryDist <= maxChars * 0.35) {
-        // Use the boundary — but include a few lines before it for context
-        const ctxLinesBefore = Math.min(2, bestBoundaryIdx.lineIndex);
-        splitAt = this.charPositionAtLine(lines, bestBoundaryIdx.lineIndex - ctxLinesBefore);
-      } else if (bestBoundaryIdx !== null) {
-        // Boundary found but too far — use it anyway rather than hard-cutting mid-function
-        const ctxLinesBefore = Math.min(2, bestBoundaryIdx.lineIndex);
-        splitAt = this.charPositionAtLine(lines, bestBoundaryIdx.lineIndex - ctxLinesBefore);
-      } else {
-        // No boundary found in range — hard cut at maxChars * 0.85 to leave room for overlap
-        splitAt = pos + Math.floor(maxChars * 0.85);
-        
-        // Try to break at a newline near the cut point (prefer line boundaries)
-        const afterCut = content.slice(splitAt, splitAt + 100);
-        const newLineIdx = afterCut.indexOf('\n');
-        if (newLineIdx > 0 && newLineIdx < 50) {
-          splitAt += newLineIdx; // Move cut to end of current line
-        } else {
-          // Find previous newline going backwards from the hard-cut point
-          const prevNewline = content.lastIndexOf('\n', splitAt - 1);
-          if (prevNewline > pos + maxChars * 0.5) {
-            splitAt = prevNewline; // Cut at end of line instead of mid-line
-          }
-        }
-      }
-
-      const chunkContent = content.slice(pos, splitAt).trimEnd();
-      
-      chunks.push({ 
-        content: chunkContent, 
-        startLine: this.lineNumberAtChar(content, pos),
-        endLine: this.lineNumberAtChar(content, Math.min(splitAt - 1, content.length)),
-        fullContent: false 
-      });
-
-      // Move to next position with overlap
-      const overlapStart = splitAt - overlapChars;
-      pos = Math.max(overlapStart, splitAt); // Ensure forward progress even if overlap is large
-    }
-
-    return chunks;
+  chunkFileContent(content, maxChars = 1500, overlapChars = 0) {
+    const records = splitCodeContent(content, { maxChars, overlapLines: overlapChars });
+    return records.map((chunk) => ({
+      content: chunk.content,
+      startLine: chunk.startLine,
+      endLine: chunk.endLine,
+      fullContent: chunk.fullContent,
+      splitStrategy: chunk.splitStrategy,
+      endBoundary: chunk.endBoundary,
+    }));
   }
 
   /** Get character position at the start of a given line index */
@@ -1324,6 +1181,14 @@ class GSDKnowledgeSync {
     const metadata = this.extractCodeMetadata(filePath, fullContent, relPath);
     const lang = this.detectLanguage(filePath);
 
+    // Doc<->Code correlation (R003/D005): mirror buildCodePayload's pattern so chunks
+    // carry the same relatedDocPaths/relatedDocIds fields; empty arrays on no match.
+    const docMatches = docIndex && docIndex.length > 0
+      ? this.findRelatedDocsForCode(relPath, fullContent, docIndex)
+      : [];
+    const relatedDocPaths = docMatches.map(d => d.path);
+    const relatedDocIds = docMatches.flatMap(d => d.ids || []);
+
     return {
       project_id: this.projectName,
       type: 'code',
@@ -1339,6 +1204,10 @@ class GSDKnowledgeSync {
       // Line range within original file
       startLine: chunkData.startLine,
       endLine: chunkData.endLine,
+      
+      // Split decision (R006): HOW this chunk was produced and where it ends
+      split_strategy: chunkData.splitStrategy,
+      end_boundary: chunkData.endBoundary,
       
       // Content — only this chunk's content (not full file)
       content: chunkData.content,
@@ -1357,6 +1226,9 @@ class GSDKnowledgeSync {
       
       // Reusable flag (computed from full file content)
       reusable: await this.isReusable(filePath, fullContent),
+      // Related documentation (R003): same fields as buildCodePayload
+      relatedDocPaths: relatedDocPaths,
+      relatedDocIds: relatedDocIds,
       timestamp: Date.now(),
     };
   }

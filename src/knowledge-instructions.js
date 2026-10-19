@@ -36,10 +36,10 @@ GSD-Qdrant is installed. Use \`auto_retrieve\` (via \`gsd-qdrant\` MCP server) t
 ### How to call
 
 \`\`\`
-auto_retrieve(task: "your task description", limit: 3, includeContent: false)
+auto_retrieve(task: "library names + symbols + file paths, 2-4 keywords", limit: 3)
 \`\`\`
 
-Set \`includeContent: true\` when you need full source text, not just summaries.
+Content is included by default; set \`includeContent: false\` only when you want summaries without source text. A larger \`limit\` only WIDENS the search to more related files (default 3, effective max 6); it never reduces below 3.
 
 ### Query tips
 
@@ -48,7 +48,7 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
 1. **Keep exact identifiers** — function/class/library names, file paths as-is
 2. **Strip conversational framing** — remove questions, polite words, fillers
 3. **Include all topics** — list distinct concepts, drop connecting words
-4. **Any language works** — bge-m3 is multilingual; keep terms in their original language
+4. **Identifiers drive retrieval** — bge-m3 is multilingual, but short queries score on exact tokens: keep names, paths, API identifiers; bare conversational phrasing risks zero hits in any language.
 
 ### Example
 

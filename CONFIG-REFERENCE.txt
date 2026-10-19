@@ -19,7 +19,8 @@ QDRANT_QUANTIZATION   = turbo
 QDRANT_TURBO_BITS     = bits4
 QDRANT_TURBO_ALWAYS_RAM = true
 QDRANT_CHUNK_MAX      = 1500
-QDRANT_CHUNK_OVERLAP  = 200
+QDRANT_CHUNK_OVERLAP  = 0
+NOTE: value is now GUARD LINES (max 3) applied ONLY at forced split edges, not character overlap.
 GSD_QDRANT_VERBOSE    = (disabled)
 
 ================================================================

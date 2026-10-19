@@ -192,14 +192,42 @@ function trimResultsByTokenBudget(results, options = {}) {
 
   const originalCount = results.length;
 
-  for (const r of results) {
+  // D015 found-precedence trimming: process records in ASCENDING effective score,
+  // treating score null (adjacency records) as the lowest — adjacency truncates
+  // FIRST and a found (scored) chunk is truncated ONLY if the budget is still
+  // exceeded after all adjacency has been trimmed. Budgets and signature unchanged.
+  const effectiveScore = (r) => (r && typeof r.score === 'number') ? r.score : Number.NEGATIVE_INFINITY;
+  // D015 found-precedence trimming + D016 subject-majority fill priority: within
+  // the adjacency group (all score null), records belonging to files with FEWER
+  // found hits truncate FIRST — the file the query is about (its adjacency was
+  // stamped _adjacency_priority by expandFlatResults = found-hit count) keeps its
+  // interior longest. Found chunks still truncate only after ALL adjacency.
+  const adjacencyPriority = (r) => (r && typeof r._adjacency_priority === 'number') ? r._adjacency_priority : 0;
+  const order = results.map((entry, index) => ({ entry, index }));
+  order.sort((a, b) => {
+    const ea = effectiveScore(a.entry);
+    const eb = effectiveScore(b.entry);
+    if (ea !== eb) return ea < eb ? -1 : 1;
+    const pa = adjacencyPriority(a.entry);
+    const pb = adjacencyPriority(b.entry);
+    if (pa !== pb) return pa - pb;
+    return a.index - b.index;
+  });
+
+  let runningTokens = totalTokens;
+  for (const { entry: r } of order) {
+    if (runningTokens <= maxTokens) break;
     if (!r) continue;
-    if (r.content && r.content.length > maxCharsPerResult) {
-      r.content = r.content.slice(0, maxCharsPerResult);
+    if (r.content && typeof r.content === 'string' && r.content.length > maxCharsPerResult) {
+      const trimmed = r.content.slice(0, maxCharsPerResult);
+      runningTokens -= estimateTokens(r.content) - estimateTokens(trimmed);
+      r.content = trimmed;
       r._truncated = true;
     }
-    if (r.text && r.text.length > maxCharsPerResult) {
-      r.text = r.text.slice(0, maxCharsPerResult);
+    if (r.text && typeof r.text === 'string' && r.text.length > maxCharsPerResult) {
+      const trimmed = r.text.slice(0, maxCharsPerResult);
+      runningTokens -= estimateTokens(r.text) - estimateTokens(trimmed);
+      r.text = trimmed;
       r._truncated = true;
     }
   }
@@ -262,12 +290,59 @@ function formatResultsForOutput(ranked, options = {}) {
     trimmedInfo = trimResultsByTokenBudget(ranked, { maxTokens, maxCharsPerResult });
   } catch (_) { /* non-fatal — proceed with untrimmed */ }
 
-  // Clean up internal _truncated flag before output
+  // Surface truncation as an explicit output field (the agent must SEE which
+  // chunk interiors were cut, so it can ask for more) instead of hiding the
+  // internal _truncated flag.
   for (const r of ranked) {
-    if (r && '_truncated' in r) delete r._truncated;
+    if (!r) continue;
+    if ('_truncated' in r) {
+      if (r._truncated === true) r.truncated = true;
+      delete r._truncated;
+    }
   }
 
-  return { results: ranked, trimmedInfo, totalTokens };
+  const coverage = computeFileCoverage(ranked);
+  return { results: ranked, trimmedInfo, totalTokens, coverage };
+}
+
+/**
+ * Per-file coverage of the presented result set: for every source whose chunks
+ * carry chunk-index coordinates, report how many of its totalChunks were
+ * presented WHOLE (not head/tail slices, not arbiter-truncated), which indices
+ * appear, and whether the file is COMPLETE (all chunks whole). This is the
+ * reuse signal: an agent reading it knows exactly what it got and what it must
+ * ask for again. Computed AFTER trimming, from the final presented records only.
+ * @returns {Array} [{source, totalChunks, presentedChunks, fullChunks, slicedChunks, complete}]
+ * sorted complete-first, then by source.
+ */
+function computeFileCoverage(ranked) {
+  const byFile = new Map();
+  for (const r of ranked) {
+    if (!r) continue;
+    const ci = Number(r.chunkIndex);
+    const tc = Number(r.totalChunks);
+    if (!Number.isInteger(ci) || !Number.isInteger(tc) || tc < 1 || ci < 0 || ci >= tc) continue;
+    if (!r.source) continue;
+    const key = r._parent_file || r.source;
+    const e = byFile.get(key) || { source: r.source, totalChunks: tc, presented: [], full: 0, sliced: 0 };
+    const whole = !(r.role === 'head' || r.role === 'tail' || r.truncated === true);
+    e.presented.push(ci);
+    if (whole) e.full += 1; else e.sliced += 1;
+    byFile.set(key, e);
+  }
+  const out = [...byFile.values()].map((e) => {
+    const unique = [...new Set(e.presented)].sort((a, b) => a - b);
+    return {
+      source: e.source,
+      totalChunks: e.totalChunks,
+      presentedChunks: unique,
+      fullChunks: e.full,
+      slicedChunks: e.sliced,
+      complete: unique.length === e.totalChunks && e.full === e.totalChunks,
+    };
+  });
+  out.sort((a, b) => (b.complete === true ? 1 : 0) - (a.complete === true ? 1 : 0) || a.source.localeCompare(b.source));
+  return out;
 }
 
 /**
@@ -516,6 +591,7 @@ module.exports = {
   trimResultsByTokenBudget,
   sortChunksByPosition,
   formatResultsForOutput,
+  computeFileCoverage,
   formatResultsForTable,
   formatConceptsSection
 };

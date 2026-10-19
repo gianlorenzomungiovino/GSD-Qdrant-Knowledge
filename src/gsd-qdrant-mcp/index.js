@@ -102,6 +102,11 @@ const {
   formatResultsForOutput
 } = require(path.join(__dirname, '..', 're-ranking'));
 
+// Load shared chunk-adjacency flat adapter (D014: additive export of the shared
+// chunk-expander module — the SAME implementation the CLI context command uses, so
+// expansion logic exists exactly once across both entry points; zero duplication).
+const { expandFlatResults } = require(path.join(__dirname, '..', 'chunk-expander.js'));
+
 // Load query cache
 const { cache: queryCache } = require(path.join(__dirname, '..', 'query-cache'));
 
@@ -157,11 +162,11 @@ function createMcpServer() {
     'Automatically retrieve relevant cross-project context for the given task using semantic search.',
     {
       task: z.string().describe('The task or query to find relevant context for'),
-      limit: z.number().optional().default(3).describe('Maximum number of results to return'),
+      limit: z.number().optional().default(3).describe('Seed slots to return: 3 by default; larger values only WIDEN the search to more related files (min 3, effective max 6). Never reduces below 3.'),
       maxQueries: z.number().optional().default(2).describe('Maximum number of queries to attempt'),
-      includeContent: z.boolean().optional().default(false).describe('Whether to include full content in results'),
+      includeContent: z.boolean().optional().default(true).describe('Whether to include full chunk content in results (default true; the token budget caps the payload)'),
     },
-    async ({ task, limit = 3, maxQueries = 2, includeContent = false }) => {
+    async ({ task, limit = 3, maxQueries = 2, includeContent = true }) => {
       try {
         const cacheKey = `${task}|${limit}|${includeContent}`;
         const cachedResult = queryCache.get(cacheKey);
@@ -338,7 +343,7 @@ function createMcpServer() {
             filter: {
               must: [
                 { key: 'type', match: { value: 'doc' } },
-                { key: 'language', match: { value: 'markdown' } },
+                { key: 'kindDetail', match: { value: 'markdown' } },
               ]
             }
           });
@@ -410,7 +415,11 @@ function createMcpServer() {
         const deduped = [];
         for (const [, hits] of projectGroups) {
           hits.sort((a, b) => b.score - a.score);
-          deduped.push(...hits.slice(0, 2));
+          // Monotonic widening (M001: never globally worse):
+          // at the default limit (3) this is identical to the historical 2/project.
+          // Only a larger agent-provided limit lets a third project file compete.
+          const perProject = Math.max(2, Math.min(3, Math.ceil(limit / 2)));
+          deduped.push(...hits.slice(0, perProject));
         }
         deduped.sort((a, b) => b.score - a.score);
 
@@ -426,15 +435,34 @@ function createMcpServer() {
         regularResults.sort((a, b) => b.score - a.score);
         limitedContextDocs.sort((a, b) => b.score - a.score);
 
-        // Apply section limits
-        const MAX_CODE_RESULTS = 3;
+        // Apply section limits — seed slots follow `limit` monotonically:
+        // floor = the historical 3 (never less, at any limit), cap 6.
+        // The old constant silently ignored the agent's limit; the slice order
+        // guarantees the old top-3 remains a prefix of any wider slice.
+        const MAX_CODE_RESULTS = Math.max(3, Math.min(6, limit));
         const codeResults = regularResults.slice(0, MAX_CODE_RESULTS);
         const contextDocsSection = limitedContextDocs;
 
         applySymbolBoost(codeResults, task);
         applySymbolBoost(contextDocsSection, task);
 
-        const { results: formattedCodeResults, trimmedInfo: codeTrimmed, totalTokens: codeTokens } = formatResultsForOutput(codeResults, { maxTokens: 4000 });
+        // Grow the final code section to real adjacent chunks plus head/tail AFTER final
+        // slice/boost and immediately before the budget arbiter — same shared adapter and
+        // identical [expansion] logger convention as the CLI entry point. Degradation is
+        // visible and never fatal; docs are never expanded (adapter touches only type code).
+        const expansionLogger = (event) => {
+          if (process.env.GSD_QDRANT_VERBOSE === '1') {
+            console.error('[expansion] ' + JSON.stringify(event));
+          }
+        };
+        const expandedCode = await expandFlatResults(codeResults, {
+          client: sync.client,
+          collection: CONFIG.collectionName,
+          fullFileContext: true,
+          logger: expansionLogger
+        });
+
+        const { results: formattedCodeResults, trimmedInfo: codeTrimmed, totalTokens: codeTokens, coverage: codeCoverage } = formatResultsForOutput(expandedCode, { maxTokens: 4000 });
         const { results: formattedContextDocs, trimmedInfo: docTrimmed, totalTokens: docTokens } = formatResultsForOutput(contextDocsSection, { maxTokens: 2000 });
 
         const totalTokensAll = codeTokens + docTokens;
@@ -456,6 +484,10 @@ function createMcpServer() {
             relevance_score: hit.score,
             match_type: 'semantic',
             section: 'code-results',
+            role: hit._gsd_adjacency === true ? (hit.role || 'adjacency') : 'found',
+            chunk_index: Number.isInteger(hit.chunkIndex) ? hit.chunkIndex : null,
+            total_chunks: Number.isInteger(hit.totalChunks) ? hit.totalChunks : null,
+            truncated: hit.truncated === true ? true : null,
           })),
           ...formattedContextDocs.map(hit => ({
             type: hit.type,
@@ -477,6 +509,7 @@ function createMcpServer() {
         const cachePayload = {
           task,
           results,
+          fileCoverage: codeCoverage,
           totalResults: formattedCodeResults.length + formattedContextDocs.length,
           codeResultsCount: formattedCodeResults.length,
           contextDocsCount: formattedContextDocs.length,

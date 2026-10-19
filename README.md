@@ -1,4 +1,4 @@
-# gsd-qdrant-knowledge
+# GSD-Qdrant-Knowledge
 
 **Cross-project semantic knowledge base for AI coding agents.**
 
@@ -13,11 +13,11 @@ An agent that reinvents the wheel every time it switches projects? Not anymore. 
 ```
   ┌──────────────────┐
   │  .gsd/*.md       │
-  │  source code     │  ──────────►
+  │  source code     │
   │  (all projects)  │
   └──────────────────┘
             │
-            │  sync / post-commit
+            │  sync / post-commit hook
             ▼
   ┌──────────────────┐
   │  Qdrant          │
@@ -25,17 +25,39 @@ An agent that reinvents the wheel every time it switches projects? Not anymore. 
   │  (per-project)   │
   └──────────────────┘
             │
-            │  auto-retrieve
+            │  search + re-rank
+            │  (CLI context / MCP auto_retrieve)
             ▼
-  Results with relevance_score
-  (0.92 — 0.99 for strong matches)
+  ┌──────────────────┐
+  │  flat search +   │
+  │  re-ranking      │
+  └──────────────────┘
+            │
+            │  chunk adjacency expansion
+            │  (found + ±3 adjacent + head/tail)
+            ▼
+  ┌──────────────────┐
+  │  agent context   │
+  │  (full chunks +  │
+  │   adjacent +     │
+  │   head/tail)     │
+  └──────────────────┘
 ```
 
-1. **Auto-sync** — after every local commit, `.gsd/` and source code are indexed into the project's Qdrant collection
-2. **Deep code analysis** — extraction of signatures, JSDoc, comments, GSD IDs, bidirectional links with documentation
-3. **Chunked docs** — large `.md` files are split at headings (`#`, `##`, `###`) for precise semantic embedding, zero data loss
-4. **Boosted search** — vector cosine + lexical TF-lite + boosting for reusable content and cross-project patterns
-5. **Auto-retrieve hook** — injects relevant context before every answer, without the agent needing to remember to search
+Two loops run on their own, and neither needs your attention:
+
+- **Indexing** happens after every local commit: each project's documentation and source code are embedded into that project's own Qdrant collection. Code is cut at real syntactic boundaries — where a declaration or a section ends — never in the middle of a statement, and nothing is ever truncated away.
+- **Retrieval** happens before every answer: a hook searches across projects, ranks what it finds, and hands the agent the _whole_ context around each match — the neighbouring pieces of the same file, plus the top and bottom of that file — trimmed by a single budget that never drops the match itself.
+
+That is the whole user experience: ask a question, get the relevant context, never remember to search.
+
+1. **Auto-sync** — after each local commit, documentation and source code are indexed into the project's collection
+2. **Boundary-aware chunking** — code and documents are split where a declaration or a section ends, and every chunk records the decision it came from
+3. **Boosted search + re-ranking** — semantic similarity plus light lexical matching, rewarded for recent files, paths the query mentions, and cross-project reuse
+4. **Adjacent-context expansion** — a match is returned together with the pieces before and after it plus the file's head and tail, then trimmed by one budget that keeps the match in full
+5. **Auto-retrieve hook** — injects that context before every answer, so the agent never has to search
+
+Implementation specifics (module names, thresholds, payload fields) live further down, in [Retrieval internals](#retrieval-internals-chunking-adjacency-budgets-correlation) — keep this section as the pitch.
 
 ## Auto-retrieve: context arrives on its own
 
@@ -56,18 +78,19 @@ An agent without cross-project context tends to rewrite patterns that already ex
 
 ## Features
 
-| Feature                         | Detail                                                                                                                                                                                                                  |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 🗜️ **TurboQuant multi-bit**     | Qdrant 1.18+ with vector quantization: **bits4** (8x), **bits2** (16x), **bits1_5** (24x), **bits1** (32x) — 94% ANN recall (bits4), faster search (smaller vectors = more data in CPU cache)                           |
-| ⚡ **Auto-retrieve hook**       | **★ Unique** — Automatic context injection before every answer. Zero manual queries, zero tokens wasted reinventing                                                                                                     |
-| 🌐 **Cross-project retrieval**  | Per-project collections with multilingual bge-m3-1024 embedding — all projects share the same knowledge base through cross-project search                                                                               |
-| 🔍 **Flat search + re-ranking** | Flat search(LIMIT=30) → lexical rescue pre-threshold → composite score filtering(≥0.70 / ≥0.48) → recency/path matching → token truncation; more candidates for the re-ranker, unified thresholds                       |
-| 📊 **Advanced re-ranking**      | Recency boost +0.05 (files <30 days), path matching +0.15, symbol boost ×1.5, source path overlap up to +0.20 — unified composite formula `0.6×sim + 0.15×recency + 0.05×importance + boosts` across all 3 entry points |
-| 🔗 **Doc↔Code linking**         | **★ Unique** — every snippet has `relatedDocPaths` and `relatedDocIds`: code knows which docs belong to it, and docs know which code files cite them. Bidirectional contextual retrieval                                |
-| 💻 **Smart code indexing**      | bge-m3-1024 with path-first (first line = file path) and weighted header SIGNATURES:/EXPORTS:/IMPORTS: — code is indexed as agents read it                                                                              |
-| 📄 **Markdown chunking**        | Large `.md` files split at headings (6000 char chunks, 400 overlap) — each chunk is a separate Qdrant point with position metadata. Zero data loss.                                                                     |
-| 🔄 **Auto-sync**                | `post-commit` hook syncs automatically. Health check on Qdrant before every sync. Zero manual configuration                                                                                                             |
-| 🎯 **Multi-collection**         | `.mcp.json` as source of truth for COLLECTION_NAME, QDRANT_URL, QDRANT_QUANTIZATION, QDRANT_TURBO_BITS. Setup with `--collection`, `--force`, CLI flags for every command.                                              |
+| Feature                          | Detail                                                                                                                                                                                                                                                                                         |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 🗜️ **TurboQuant multi-bit**      | Qdrant 1.18+ with vector quantization: **bits4** (8x), **bits2** (16x), **bits1_5** (24x), **bits1** (32x) — 94% ANN recall (bits4), faster search (smaller vectors = more data in CPU cache)                                                                                                  |
+| ⚡ **Auto-retrieve hook**        | **★ Unique** — Automatic context injection before every answer. Zero manual queries, zero tokens wasted reinventing                                                                                                                                                                            |
+| 🌐 **Cross-project retrieval**   | Per-project collections with multilingual bge-m3-1024 embedding — all projects share the same knowledge base through cross-project search                                                                                                                                                      |
+| 🔍 **Flat search + re-ranking**  | Flat search(LIMIT=30) → lexical rescue pre-threshold → composite score filtering(≥0.70 / ≥0.48) → recency/path matching → token truncation; more candidates for the re-ranker, unified thresholds                                                                                              |
+| 📊 **Advanced re-ranking**       | Recency boost +0.05 (files <30 days), path matching +0.15, symbol boost ×1.5, source path overlap up to +0.20 — unified composite formula `0.6×sim + 0.15×recency + 0.05×importance + boosts` across all 3 entry points                                                                        |
+| 🔗 **Doc↔Code linking**          | **★ Unique** — chunked code payloads carry `relatedDocPaths` and `relatedDocIds` computed at sync time (`buildChunkedCodePayload`, `src/gsd-qdrant-template.js`): every code chunk knows which docs belong to it, and docs know which code files cite them. Bidirectional contextual retrieval |
+| 💻 **Smart code indexing**       | bge-m3-1024 with path-first (first line = file path) and weighted header SIGNATURES:/EXPORTS:/IMPORTS: — code is indexed as agents read it                                                                                                                                                     |
+| 📄 **Markdown chunking**         | Large `.md` files split at heading boundaries; overlap = guard **lines** carried only at chunk edges marked forced (default `0` = no overlap) — each chunk is a separate Qdrant point with position metadata (`split_strategy`, `end_boundary`). Zero data loss.                               |
+| 🔧 **Chunk adjacency expansion** | **★ Unique** — every hit is grown to its real neighbours: found chunk + ±3 adjacent chunks + first/last-10-lines head/tail, fetched with ONE batched `retrieve` (`expandFlatResults`, `src/chunk-expander.js`) — at both entry points (CLI `context` and MCP `auto_retrieve`) full-file windows by default; the ±3 window and head/tail slicing remain as module dials. |
+| 🔄 **Auto-sync**                 | `post-commit` hook syncs automatically. Health check on Qdrant before every sync. Zero manual configuration                                                                                                                                                                                    |
+| 🎯 **Multi-collection**          | `.mcp.json` as source of truth for COLLECTION_NAME, QDRANT_URL, QDRANT_QUANTIZATION, QDRANT_TURBO_BITS. Setup with `--collection`, `--force`, CLI flags for every command.                                                                                                                     |
 
 ## Scoring (bge-m3 + flat search + re-ranking)
 
@@ -94,33 +117,48 @@ The re-ranking applies:
 - **Source path overlap up to +0.20** — the file basename (`ProjectCard.jsx`) is tokenized and compared with query tokens
 - **crossProjectBoost +0.06** for results from other projects
 
-Unified thresholds: flat search returns up to LIMIT=30 candidates (CLI) / LIMIT=15 (MCP), filters by SCORE_THRESHOLD **0.70** (primary) / FALLBACK_THRESHOLD **0.48** (fallback). Re-ranking does the final filtering.
+Unified thresholds: flat search returns up to LIMIT=30 candidates (MCP `auto_retrieve`) / grouped search with LIMIT=5 × groups of 2 (CLI `context`), filters by SCORE_THRESHOLD **0.70** (primary) / FALLBACK_THRESHOLD **0.48** (fallback). Re-ranking does the final filtering.
+
+## Retrieval internals (chunking, adjacency, budgets, correlation)
+
+This is the implementation detail behind the pitch above — module names, payload fields, and the numbers you can grep in `src/`.
+
+**Boundary-aware chunking** (`src/chunk-splitter.js`). Code chunks end at a true boundary: the closing brace of a top-level declaration (brace depth 0 for js/ts/jsx/css), a dedent edge in Python, `:label` sections in batch files. Documentation chunks end at ATX headings. `--chunk-max` is a ceiling, not a sliding window: the split is taken at the last real boundary before the ceiling, and only an oversized single construct is force-cut. Every chunk payload records the decision it came from — `split_strategy` (`heading` | `newline-fallback`) and `end_boundary` (`declaration` | `heading` | `forced`) — and only an edge marked `forced` may carry over up to 3 guard lines into the next chunk. `QDRANT_CHUNK_OVERLAP` / `--chunk-overlap` means exactly those guard lines; the default is `0`, i.e. no duplicated content on a clean split.
+
+**One shared expansion module** (`src/chunk-expander.js`, entry point `expandFlatResults`). The CLI `context` command and the MCP `auto_retrieve` tool call the same adapter, so behaviour is identical on both entry points. Each found chunk is grown into its real neighbours: up to ±3 adjacent chunks addressed by computed point ids and resolved with **one batched `client.retrieve`** per query, plus the first/last 10 lines of the source file as head/tail. Adjacency records carry the same shape as hits, so positional sorting and output formatting consume them unchanged.
+
+**Single budget arbiter** (`trimResultsByTokenBudget` in `src/re-ranking.js`). 4000 tokens for code results and 2000 for context documents, applied once after expansion. Adjacency is trimmed first and the found chunk keeps precedence, so a budget can never silently drop what you actually asked for.
+
+**Correlation at sync time.** `buildChunkedCodePayload` (`src/gsd-qdrant-template.js`) fills `relatedDocPaths` / `relatedDocIds` on each chunk payload from the documentation index it already has — computed once during sync, stored on the point, with empty arrays when nothing matches. A code hit therefore drags the documentation that describes it, and documentation knows which code files cite it.
+
+**Degradation never breaks retrieval.** A missing or deleted neighbour yields fewer records (logged as `expansion: partial`); a dead server returns the unexpanded hit (`expansion: failed`). The module never throws and never prints on its own — diagnostics go to the injected logger, so retrieval degrades instead of failing.
 
 ## Retrieval pipeline (detail)
 
 ```
-flat search(LIMIT=30 CLI / 15 MCP, bge-m3-1024)
+flat search(bge-m3-1024; LIMIT=30 MCP / grouped LIMIT=5 CLI)
     → lexical rescue pre-threshold (+symbol match ×1.5, +source overlap up to 0.12)
     → composite score filtering(≥0.70 primary / ≥0.48 fallback)
     → sortChunksByPosition() (ordering by startLine)
     → sibling file expansion (.css ↔ .jsx same stem)
     → re-ranking(composite: recency + path match + symbol boost ×1.5 + source overlap + crossProjectBoost)
-    → token estimation/truncation(8000 max, 800 chars per result)
+    → chunk adjacency expansion(found chunk + ±3 adjacent chunks + head/tail, ONE batched retrieve)
+    → token estimation/truncation(4000 tokens code / 2000 docs; single arbiter, found-chunk precedence, adjacency trimmed first)
 ```
 
 The **lexical rescue pre-threshold** is the key step that allows files with meaningful names (`ProjectCard.jsx`, `AuthMiddleware.ts`) to survive the cutoff even when the semantic embedding alone isn't enough. Without this step, a borderline vector score (e.g. 0.41) would be eliminated before re-ranking could apply lexical boosts.
 
-**CLI context output**: In addition to standard retrieval, the `context` command produces a structured markdown table with detected technology patterns, expanded related concepts (two-phase search), and related documentation.
+**CLI context output**: In addition to standard retrieval, the `context` command produces a structured markdown table with detected technology patterns, expanded related concepts (two-phase search), and related documentation — then prints the budgeted expansion result (found chunks plus their adjacent chunks and head/tail) as fenced content sections, so the real code context actually reaches the agent.
 
 ## CLI output example
 
-```
+````
 **Detected patterns:** React, TypeScript
 
-| File | Description | Project | Technique |
-|------|-----------|----------|---------|
-| [src/auth/jwt.js](#src_auth_jwt_js) | JwtModule | payment-service | code/javascript |
-| [lib/auth.ts](#lib_auth_ts) | type AuthConfig | api-gateway | code/typescript |
+| File                                | Description     | Project         | Technique       |
+| ----------------------------------- | --------------- | --------------- | --------------- |
+| [src/auth/jwt.js](#src_auth_jwt_js) | JwtModule       | payment-service | code/javascript |
+| [lib/auth.ts](#lib_auth_ts)         | type AuthConfig | api-gateway     | code/typescript |
 
 ## Related elements
 
@@ -129,7 +167,15 @@ The **lexical rescue pre-threshold** is the key step that allows files with mean
 
 2. **useAuth** — const useAuth = () =>
    - Source: start/src/contesti/useAuth.js
+
+### src/auth/jwt.js [chunk 2/3]
+```js
+function jwtSign(payload, secret) {
+  // adjacent chunk of the found hit
+  ...
+}
 ```
+````
 
 ## CLI
 
@@ -139,18 +185,21 @@ gsd-qdrant-knowledge sync                   # Manual synchronization
 gsd-qdrant-knowledge context "query"        # Manual semantic search
 gsd-qdrant-knowledge status                 # Show package version
 gsd-qdrant-knowledge --version              # Show package version
+gsd-qdrant-knowledge --help                 # Full grouped command catalog (also -h; unknown commands print it with exit 1)
 ```
 
 ### Common flags
 
-| Flag              | Default                 | Description                                   |
-| ----------------- | ----------------------- | --------------------------------------------- |
-| `--collection`    | `gsd_memory`            | Collection name                               |
-| `--qdrant-url`    | `http://localhost:6333` | Qdrant server URL                             |
-| `--turbo-bits`    | `bits4`                 | TQ bits: `bits4`, `bits2`, `bits1_5`, `bits1` |
-| `--quantization`  | `turbo`                 | `turbo` or `none`                             |
-| `--chunk-max`     | `1500`                  | Max chars per chunk (code)                    |
-| `--chunk-overlap` | `200`                   | Chunk overlap (code)                          |
+| Flag              | Default                 | Description                                                                                      |
+| ----------------- | ----------------------- | ------------------------------------------------------------------------------------------------ |
+| `--collection`    | `gsd_memory`            | Collection name                                                                                  |
+| `--qdrant-url`    | `http://localhost:6333` | Qdrant server URL                                                                                |
+| `--turbo-bits`    | `bits4`                 | TQ bits: `bits4`, `bits2`, `bits1_5`, `bits1`                                                    |
+| `--quantization`  | `turbo`                 | `turbo` or `none`                                                                                |
+| `--chunk-max`     | `1500`                  | Max chars per chunk (code)                                                                       |
+| `--chunk-overlap` | `0`                     | Guard **lines** carried into the next chunk at forced chunk edges only (max 3); `0` = no overlap |
+
+Set `GSD_QDRANT_VERBOSE=1` (or pass `--verbose`) and the `context` command writes `[expansion]` diagnostic events (`partial` / `failed` chunk-adjacency degradation) to stderr.
 
 Installation and configuration: **[SETUP.md](SETUP.md)**
 

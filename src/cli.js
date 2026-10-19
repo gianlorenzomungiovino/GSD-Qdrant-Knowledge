@@ -12,7 +12,7 @@
 const { spawnSync } = require('child_process');
 const readline = require('readline');
 const fs = require('fs');
-const { existsSync, readFileSync, writeFileSync } = fs;
+const { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, unlinkSync } = fs;
 const { join, dirname, basename } = require('path');
 
 const PROJECT_ROOT = process.cwd();
@@ -52,7 +52,7 @@ function parseCliConfigFlags(cliArgs) {
     QDRANT_QUANTIZATION: cliArgs['quantization'] !== undefined ? cliArgs['quantization'] : (process.env.QDRANT_QUANTIZATION || 'turbo'),
     QDRANT_TURBO_BITS: cliArgs['turbo-bits'] || process.env.QDRANT_TURBO_BITS || 'bits4',
     QDRANT_CHUNK_MAX: cliArgs['chunk-max'] || process.env.QDRANT_CHUNK_MAX || '1500',
-    QDRANT_CHUNK_OVERLAP: cliArgs['chunk-overlap'] || process.env.QDRANT_CHUNK_OVERLAP || '200',
+    QDRANT_CHUNK_OVERLAP: cliArgs['chunk-overlap'] || process.env.QDRANT_CHUNK_OVERLAP || '0', // guard lines at forced edges only (R004)
     GSD_QDRANT_VERBOSE: cliArgs['verbose'] ? '1' : (process.env.GSD_QDRANT_VERBOSE || ''),
   };
 }
@@ -362,10 +362,10 @@ GSD-Qdrant is installed. Use \`auto_retrieve\` (via \`gsd-qdrant\` MCP server) t
 ### How to call
 
 \`\`\`
-auto_retrieve(task: "your task description", limit: 3, includeContent: false)
+auto_retrieve(task: "your task description", limit: 3)
 \`\`\`
 
-Set \`includeContent: true\` when you need full source text, not just summaries.
+Content is included by default; set \`includeContent: false\` to receive summaries only (cheaper, less useful).
 
 ### Query tips
 
@@ -845,6 +845,10 @@ async function runContext(query) {
   const { findRelatedConcepts } = require(findFileInCliRoot('related-concepts.js') || 'src/related-concepts.js');
   const { findRelatedDocs } = require(findFileInCliRoot('related-docs.js') || 'src/related-docs.js');
 
+  // Load the shared flat-record adapter (D014: the only new call-site logic here —
+  // expansion itself lives in chunk-expander.js, shared with MCP, zero duplication)
+  const { expandFlatResults } = require(findFileInCliRoot('chunk-expander.js') || 'src/chunk-expander.js');
+
   const project_id = basename(PROJECT_ROOT);
 
   if (!query) {
@@ -926,7 +930,16 @@ async function runContext(query) {
     .sort((a, b) => b.score - a.score)
     .slice(0, LIMIT);
 
-  const { results: formattedResults, trimmedInfo, totalTokens } = formatResultsForOutput(ranked, { maxTokens: 4000 });
+  // Grow each found chunk to its real adjacent chunks plus head/tail AFTER final
+  // slice/dedup, immediately before the budget arbiter. Degradation is visible
+  // (expansion: partial / expansion: failed) and never fatal; table, pattern and
+  // related-docs paths keep using the ORIGINAL found list `ranked`.
+  const logger = (event) => {
+    if (process.env.GSD_QDRANT_VERBOSE === '1') console.error('[expansion] ' + JSON.stringify(event));
+  };
+  const expanded = await expandFlatResults(ranked, { client: sync.client, collection: sync.collectionName, fullFileContext: true, logger });
+
+  const { results: formattedResults, trimmedInfo, totalTokens, coverage } = formatResultsForOutput(expanded, { maxTokens: 4000 });
 
   // Detect patterns across all ranked results
   const topPatterns = getTopPatterns(ranked);
@@ -951,6 +964,94 @@ async function runContext(query) {
   } catch (tableErr) {
     // Silent failure
   }
+
+  // Print the expanded context as a markdown content section — the table never
+  // shows content, so without this the expanded chunks could never reach an agent.
+  // Section order follows formatResultsForOutput result order (found-first,
+  // adjacency right after its hit); falsy content is skipped.
+  try {
+    let section = '';
+    if (coverage && coverage.length > 0) {
+      const covLines = coverage.map((c) => {
+        const state = c.complete ? 'COMPLETE — all chunks whole' : `PARTIAL — ${c.fullChunks}/${c.totalChunks} chunks whole, ${c.slicedChunks} sliced/cut`;
+        return `- ${c.source}: ${state} (presented chunks ${c.presentedChunks.map((i) => i + 1).join('+') || '—'})`;
+      });
+      section += '### File coverage\n' + covLines.join('\n') + '\n\n';
+    }
+    for (const r of formattedResults) {
+      if (!r) continue;
+      const content = r.content;
+      if (!content) continue; // guard falsy content
+      const source = r.source || '—';
+      let title = `### ${source}`;
+      const ci = Number(r.chunkIndex);
+      const tc = Number(r.totalChunks);
+      if (Number.isInteger(ci) && Number.isInteger(tc) && tc >= 1 && ci >= 0 && ci < tc) {
+        title += ` [chunk ${ci + 1}/${tc}]`;
+      }
+      if (r.truncated === true) title += ' (interior truncated — ask again for the rest)';
+      const fence = r.language ? '```' + r.language : '```';
+      section += title + '\n\n' + fence + '\n' + content + '\n```\n\n';
+    }
+    if (section) console.log(section);
+  } catch (contentErr) {
+    // Silent failure — content section omitted
+  }
+}
+
+// ─── Command registry (single source of truth for the help catalog — D010) ─
+// Each entry carries only flags that actually parse on the CLI; chunk knobs
+// (QDRANT_CHUNK_MAX/OVERLAP) are env/config only and are not listed here.
+const COMMAND_REGISTRY = [
+  { title: 'Setup and lifecycle', commands: [
+    { cmd: 'setup', usage: 'setup [--project <path>] [--collection <name>] [--force]',
+      flags: ['--project', '--collection', '--force'],
+      description: 'Configure GSD integration for a project: .mcp.json, MCP registration, git hooks, knowledge instructions, and initial sync of .gsd docs' },
+    { cmd: 'migrate', usage: 'migrate',
+      flags: [],
+      description: 'Remove old gsd-qdrant-knowledge/ install directories left by previous versions' },
+    { cmd: 'uninstall', usage: 'uninstall',
+      flags: [],
+      description: 'Remove project artifacts: Qdrant points, MCP registration, git hooks, and knowledge instructions' },
+  ]},
+  { title: 'Indexing and search', commands: [
+    { cmd: 'sync', usage: 'sync [--collection <name>]',
+      flags: ['--collection'],
+      description: 'Re-index GSD project documents into the collection: delete old points, re-embed current docs' },
+    { cmd: 'context', usage: 'context <query>',
+      flags: [],
+      description: 'Build search context for a query against the collection and print matching chunks with expansion' },
+  ]},
+  { title: 'Inspection', commands: [
+    { cmd: 'status', usage: 'status [--collection <name>]',
+      flags: ['--collection'],
+      description: 'Show Qdrant collection stats, server reachability, and MCP registration status' },
+  ]},
+  { title: 'Collections', commands: [
+    { cmd: 'delete', usage: 'delete <collection-name>',
+      flags: [],
+      description: 'Delete a Qdrant collection (irreversible; asks for confirmation)' },
+  ]},
+]
+
+function printHelpCatalog() {
+  const out = []
+  out.push('gsd-qdrant-knowledge — GSD project knowledge via a local Qdrant collection')
+  out.push('Usage: gsd-qdrant-knowledge <command> [options]   (no command = setup)')
+  out.push('')
+  for (const group of COMMAND_REGISTRY) {
+    out.push(group.title)
+    for (const entry of group.commands) {
+      out.push('  ' + entry.cmd.padEnd(10) + '  ' + entry.usage + '  — ' + entry.description)
+    }
+    out.push('')
+  }
+  out.push('Options')
+  out.push('  --version, -v   Print the tool version and exit')
+  out.push('  --help, -h      Print this command catalog and exit')
+  out.push('  GSD_QDRANT_VERBOSE=true   Extra diagnostic logging (verbose mode)')
+  out.push('  QDRANT_URL="..."          Qdrant endpoint used by setup/sync/status (default: ' + DEFAULT_QDRANT_URL + ')')
+  console.log(out.join('\n'))
 }
 
 // ─── Main ────────────────────────────────────────────────────────────
@@ -959,6 +1060,13 @@ async function main() {
   const rawArgs = process.argv.slice(2);
   const { positional, args } = parseArgs(rawArgs);
   const command = positional[0];
+
+  // Help intercept — must precede every side effect. parseArgs consumes '--help'
+  // as a flag, so args['help'] is checked alongside the literal positional forms.
+  if (command === '--help' || command === '-h' || args['help']) {
+    printHelpCatalog();
+    process.exit(0);
+  }
 
   if (args['version'] || args['v'] || command === '--version' || command === '-v') {
     const pkgPath = findFileInCliRoot('package.json');
@@ -1011,10 +1119,15 @@ async function main() {
     }
     await deleteCollection(collectionName);
     return;
+  } else if (!command) {
+    // Backward-compatible default: no command still means setup.
+    setupProject();
+  } else {
+    console.log(`Unknown command '${command}'`);
+    console.log("Run 'gsd-qdrant-knowledge --help' for the full command catalog.");
+    printHelpCatalog();
+    process.exit(1);
   }
-
-  // Default: run setup (backward compatible)
-  setupProject();
 }
 
 main();

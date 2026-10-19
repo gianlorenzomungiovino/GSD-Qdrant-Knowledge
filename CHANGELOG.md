@@ -2,84 +2,142 @@
 
 ## 2.4.0
 
-**Major release: Qdrant 1.19 migration, multi-collection targeting, markdown chunking, and CLI improvements**
+**Major release: Qdrant 1.19 migration, multi-collection targeting, markdown chunking, true-boundary chunking with chunk-adjacency retrieval, and CLI improvements**
 
-### Qdrant Client 1.19 upgrade
+### Qdrant client upgrade to v1.19
 
-- **Migrato da `@qdrant/js-client-rest` v1.7 a v1.19** — breaking change nel client, tutti i metodi di query aggiornati.
-- **`client.search()` → `client.query()`** — nuova API richiede `query: vector, using: vectorName`. La struttura `nearest: { vector: { name, vector } }` viene ignorata dal server Qdrant 1.19 (causava risultati casuali con score=1.0). `client.queryGroups()` usa invece `vector: { name, vector }` (sintassi diversa).
-- **Return type differente**: `client.query()` ritorna `{ points: [...] }` (non array diretto).
-- **`searchPointGroups()` → `queryGroups()`** — rename del metodo per il grouping (usato in CLI `context`).
-- **`client.scroll()` API unchanged** — utilizzato per chunk cleanup e project listing.
-- **Breaking**: vecchi metodi `search()` e `searchPointGroups()` rimossi in v1.19 — il codice falliva con `TypeError` se non migrato.
+- **Migrated from `@qdrant/js-client-rest` v1.7 to v1.19** — a breaking change in the client; every query method was updated.
+- **`client.search()` → `client.query()`** — the new API requires `query: <vector>, using: <vectorName>`. The `nearest: { vector: { name, vector } }` shape is silently ignored by the Qdrant 1.19 server, which returned arbitrary results with `score = 1.0`. `client.queryGroups()` instead takes `vector: { name, vector }` (different syntax).
+- **Different return type**: `client.query()` returns `{ points: [...] }`, not a bare array.
+- **`searchPointGroups()` → `queryGroups()`** — method rename for grouped retrieval (used by the CLI `context` command).
+- **`client.scroll()` unchanged** — still used for chunk cleanup and project listing.
+- **Breaking**: `search()` and `searchPointGroups()` no longer exist in v1.19, so unmigrated code fails with `TypeError`.
 - **Files updated**: `gsd-qdrant-mcp/index.js`, `gsd-qdrant-template.js`, `related-docs.js`, `related-concepts.js`, `cli.js`.
 
-### Multi-collection targeting con `.mcp.json` come source of truth
+### Multi-collection targeting with `.mcp.json` as the source of truth
 
-- **`.mcp.json` ora contiene TUTTE le env di configurazione**: `QDRANT_URL`, `COLLECTION_NAME`, `VECTOR_NAME`, `QDRANT_QUANTIZATION`, `QDRANT_TURBO_BITS`.
-- **`setup` è il comando di default CLI** — `gsd-qdrant-knowledge` senza argomenti esegue setup.
-- **`--collection <name>`** — cambia collection in `.mcp.json` senza reinstallare nulla. Non esegue sync (deve essere lanciato esplicitamente).
-- **`--force`** — forza re-setup completo + sync iniziale.
-- **Blocco su configurazione esistente**: se `.mcp.json` esiste già, il setup blocca con messaggio guida. Per cambiare collection: `setup --collection <name>`, per re-setup: `setup --force`.
-- **`sync` legge ora la configurazione da `.mcp.json`** — `QDRANT_TURBO_BITS` e `QDRANT_QUANTIZATION` vengono letti da `.mcp.json` se non passati come flag CLI.
-- **`status` legge da `.mcp.json`** — mostra configurazione CLI, MCP e stato collection.
-- **`delete` command** — elimina una collection dal server Qdrant (con conferma).
-- **`uninstall`** — rimuove artefatti dal progetto (hook, `.mcp.json`, istruzioni KNOWLEDGE.md).
-- **Server Qdrant**: il tool supporta multiple collection sullo stesso server — ogni progetto punta alla propria collection via `.mcp.json`.
-- **Fallback a default**: il tool funziona correttamente anche senza `.mcp.json` usando valori hardcoded.
+- **`.mcp.json` now holds the whole configuration**: `QDRANT_URL`, `COLLECTION_NAME`, `VECTOR_NAME`, `QDRANT_QUANTIZATION`, `QDRANT_TURBO_BITS`.
+- **`setup` is the default CLI command** — `gsd-qdrant-knowledge` with no arguments runs setup.
+- **`--collection <name>`** — repoints `.mcp.json` to another collection without reinstalling anything; it deliberately does not sync (sync must be run explicitly).
+- **`--force`** — full re-setup plus an initial sync.
+- **Blocked when configuration already exists**: if `.mcp.json` is present, setup stops with guidance instead of overwriting. To repoint: `setup --collection <name>`; to re-setup: `setup --force`.
+- **`sync` now reads configuration from `.mcp.json`** — `QDRANT_TURBO_BITS` and `QDRANT_QUANTIZATION` are taken from `.mcp.json` when not passed as CLI flags.
+- **`status` reads `.mcp.json`** — shows CLI configuration, MCP configuration, and collection state.
+- **`delete` command** — removes a collection from the Qdrant server, with confirmation.
+- **`uninstall`** — removes the tool's artifacts from a project (hook, `.mcp.json`, KNOWLEDGE.md instructions).
+- **One server, many collections**: every project points at its own collection through `.mcp.json`.
+- **Hardcoded fallbacks**: the tool still works without `.mcp.json`, using default values.
 
-### TurboQuant values `bits1_5` e `bits1` supportati
+### TurboQuant: `bits1_5` and `bits1` now supported
 
-- **Prima**: solo `bits4` (8x) e `bits2` (16x) supportati.
-- **Ora**: `bits4` (8x), `bits2` (16x), `bits1_5` (24x), `bits1` (32x) — tutti i valori supportati da Qdrant TurboQuant.
-- **`--turbo-bits <value>`** — flag CLI per specificare la quantizzazione (es. `--turbo-bits bits1_5`).
-- **Compressione mostrata correttamente** nel log di setup/sync.
+- **Before**: only `bits4` (8x) and `bits2` (16x) were accepted.
+- **Now**: `bits4` (8x), `bits2` (16x), `bits1_5` (24x), `bits1` (32x) — every value Qdrant TurboQuant supports.
+- **`--turbo-bits <value>`** — CLI flag to select the quantization (e.g. `--turbo-bits bits1_5`).
+- **Compression reported correctly** in the setup/sync log.
 
-### Added — Markdown chunking per file `.md` di documentazione
+### Cross-project indexing scope widened
 
-- **Chunking semantic-aware**: i file `.md` grandi vengono divisi ai heading (`#`, `##`, `###`) invece di truncati.
-- **Chunk size**: 6000 caratteri, overlap 400 caratteri.
-- **Ogni chunk è un punto Qdrant separato** con `parentId` che punta al file sorgente, `chunkIndex`, `totalChunks`, `startLine`, `endLine`.
-- **`deleteOldChunks()` riutilizzato** per pulire chunk vecchi prima di re-indicizzare.
-- **`buildChunkedDocText()`** — testo embedding specifico per chunk .md con path, title, section, chunk position.
-- **`buildChunkedDocPayload()`** — payload con metadata file-level + chunk-level.
-- **`makeChunkPointId()` riutilizzato** — ID deterministici per chunk (stessa logica del code chunking).
-- **File < 6000 char**: nessun chunking, indicizzati come singolo punto (backward compatible).
-- **Troncamento 8000 char rimosso** — sostituito con chunking completo, zero perdita di dati.
+- **All project `.md` outside `.gsd/` now indexed** through the doc pipeline (chunked, doc-class payloads, included in `buildDocReferenceIndex` so README/`docs/*` can anchor code hits). `walkProjectDocs` walks recursively — nested folders included; guards: `EXCLUDED_DIRS` (prunes `.gsd`, `node_modules`, `dist`…), `GSD_PROJECT_FILES` blacklist at any depth, `LICENSE.md` boilerplate and sub-100-char stubs skipped at index time.
+- **Whitelist extended with `SUMMARY.md` and `ROADMAP-ASSESSMENT.md`** (verified against the gsd-pi fork's `auto-artifact-paths.ts` inventory). `ROADMAP-ASSESSMENT` closed a real gap: the prefix-stripper leaves trailing compound suffixes intact, so reassessments written by current GSD were never indexed. Task-scoped `SUMMARY`s (`NN-MM-TT-`) are covered by the same name rule.
+- **Unchanged by design:** `PLAN/VALIDATION/DISCUSSION/CONTINUE/AI-SPEC/UI-SPEC` and blocker docs (`REPLAN/REACTIVE-BLOCKER/PARALLEL-BLOCKER`) are never indexed — process theater or already re-injected by GSD per-project (D017).
 
-### Added — `delete` command per eliminare collection Qdrant
+### Added — Markdown chunking for documentation files
 
-- **`gsd-qdrant-knowledge delete --collection <name>`** — chiede conferma prima di eliminare tutti i punti della collection.
-- **Legge la collection da `.mcp.json`** se non specificata esplicitamente.
+- **Semantically aware chunking**: large `.md` files are split at their headings (`#`, `##`, `###`) instead of being truncated.
+- **Chunk size**: 6000 characters, 400-character overlap (later redefined — see the `--chunk-overlap` section below).
+- **Each chunk is its own Qdrant point** with `parentId` pointing at the source file, plus `chunkIndex`, `totalChunks`, `startLine`, `endLine`.
+- **`deleteOldChunks()` reused** to clean stale chunks before re-indexing.
+- **`buildChunkedDocText()`** — embedding text for a chunk .md file carrying path, title, section, and chunk position.
+- **`buildChunkedDocPayload()`** — payload with file-level plus chunk-level metadata.
+- **The doc dialect is now stored as `kindDetail: 'markdown'`** — the file-level `language` field no longer exists on doc payloads. The always-on MCP doc whitelist filter follows the rename (`language` → `kindDetail` in the must-match clause), preserving the doc layer exactly as it worked in 2.3.8 — no observable behavior change.
+- **`makeChunkPointId()` reused** — deterministic per-chunk ID using the same rule as code chunking.
+- **Files under 6000 characters**: no chunking, indexed as a single point (backward compatible).
+- **The old 8000-character truncation was removed**, replaced by full chunking with zero data loss.
 
-### Improved — CLI e UX
+### Added — `delete` command for removing a Qdrant collection
 
-- **Output setup più pulito**: meno verbose, messaggi chiari su cosa viene fatto.
-- **`status` unificato**: un comando per vedere configurazione CLI, MCP e stato collection (punti, vettori, distanza, quantizzazione, segments).
-- **Configurazione flag per ogni comando**: `--qdrant-url`, `--collection`, `--turbo-bits`, `--quantization`, `--chunk-max`, `--chunk-overlap` supportati dove rilevante.
-- **Error message migliorate**: messaggi chiari su come risolvere problemi comuni (es. "Collection changed. Run `gsd-qdrant-knowledge sync` to re-index.").
-- **Quantization mismatch**: controllo spostato da ogni sync al solo setup — spam di log rimosso, warning chiaro se la collection ha quantizzazione diversa.
+- **`gsd-qdrant-knowledge delete --collection <name>`** — asks for confirmation before deleting every point in the collection.
+- **Reads the collection from `.mcp.json`** when not given explicitly.
+
+### Added — Chunk adjacency expansion at both entry points
+
+- **New shared module `src/chunk-expander.js`** with `expandFlatResults` as its entry point: a retrieved hit is grown into its real context — **the whole file**: every chunk of the hit's file, addressed by computed point ids and resolved with **one batched `client.retrieve`** per query, at both entry points (CLI `context` and the MCP `auto_retrieve` tool). The module keeps narrower dials — a ±3 chunk window and the first/last-10-lines head/tail slicing — as the default programmatic behaviour, which the entry points no longer use.
+- **Presented context is self-describing**: every record carries its `role` (`found`/`adjacency`/`head`/`tail`), `chunk_index`/`total_chunks`, and `truncated` when the token arbiter cut its interior; a per-file `fileCoverage` states whether the WHOLE file survived. The CLI prints a `File coverage` block and `[chunk i/n]` / `(interior truncated — ask again for the rest)` headers. The agent always knows what it got and can ask for the rest — no silently missing context.
+- **Wired identically at both entry points**: CLI `context` and the MCP `auto_retrieve` tool, after dedup and positional sort, before output formatting — no duplicated logic.
+- **Degradation never breaks retrieval**: a missing or deleted neighbour yields fewer records (logged as `expansion: partial`), a dead server returns the unexpanded hit (`expansion: failed`). The module never throws and never prints; diagnostics go through the injected logger.
+- **Files added**: `src/chunk-expander.js`; integration in `src/cli.js` and `src/gsd-qdrant-mcp/index.js`.
+
+### Changed — Code and docs are now split at true boundaries
+
+- **New pure module `src/chunk-splitter.js`** splits code at real syntax edges: closing brace at brace depth 0 (js/ts/jsx/css), dedent edges in Python, `:label` sections in batch files. Markdown splits at ATX heading boundaries.
+- **`--chunk-max` is now a ceiling, not a sliding window**: a split is taken at the last true boundary before the ceiling; only an oversized single construct is force-cut, and that edge is marked.
+- **Every chunk payload records the decision it came from**: `split_strategy` (`heading` | `newline-fallback`) and `end_boundary` (`declaration` | `heading` | `forced`), so chunk boundaries are inspectable from the payload.
+- **Embedding text and the point-id rule are unchanged** — existing collections keep their addressing.
+
+### Changed — `--chunk-overlap` / `QDRANT_CHUNK_OVERLAP` means guard lines at forced edges
+
+- **Redefined**: the value is now a number of guard **lines** (effective maximum 3) carried into the next chunk, applied **only** at edges marked `end_boundary: forced`. Clean boundary splits carry no duplicated content.
+- **Default changed from 200 characters to 0** (no redundancy by default) everywhere: `src/cli.js`, the template constructor, the doc-sync call site, and `CONFIG-REFERENCE.txt`. The flag and env names are preserved.
+
+### Changed — Retrieval output is budgeted by a single arbiter
+
+- **`trimResultsByTokenBudget` in `src/re-ranking.js` is the only trimmer**: 4000 tokens for code results (CLI `context`) and 2000 tokens for context docs (MCP).
+- **Found-chunk precedence**: adjacency records are trimmed before the found chunk is ever considered, so a budget never silently drops the hit the agent asked for.
+- **Subject-majority fill priority within the cut**: the expansion stamps how many found hits landed on each file, and the arbiter truncates the adjacency of files with FEWER found hits first — the file the query is about keeps its interior longest. Cuts are surfaced (`truncated: true`), never hidden.
+
+### Added — Documentation ↔ code correlation computed once at sync
+
+- **`buildChunkedCodePayload` populates `relatedDocPaths` and `relatedDocIds`** from the `docIndex` it already receives at sync time, storing the result on every chunk payload (empty arrays when nothing matches, never a throw).
+- **Retrie-time guessing removed**: a code hit drags the documentation that describes it (and docs know which code files cite them) without any query-time matching pass.
+
+### Added — Grouped `--help` / `-h` full command catalog
+
+- **`COMMAND_REGISTRY` in `src/cli.js` is the single source of truth** for both command dispatch and the `--help` / `-h` output, which prints the grouped catalog (setup and lifecycle / indexing and search / inspection / collections) with descriptions and exits 0.
+- **Unknown commands** print the offending name, point to `--help`, and exit 1.
+- **Registry ↔ handler parity is asserted by a contract test**, so the catalog cannot drift from the implemented commands.
+
+### Improved — CLI and UX
+
+- **Cleaner setup output**: less verbose, with clear messages about what was done.
+- **Unified `status`**: one command showing CLI configuration, MCP configuration, and collection state (points, vectors, distance metric, quantization, segments).
+- **Configuration flags available for every command**: `--qdrant-url`, `--collection`, `--turbo-bits`, `--quantization`, `--chunk-max`, `--chunk-overlap` wherever they apply.
+- **Better error messages**: each explains how to resolve the problem (e.g. "Collection changed. Run `gsd-qdrant-knowledge sync` to re-index.").
+- **Quantization mismatch check moved** from every sync to setup only — the log spam is gone, and the warning is explicit when a collection's quantization differs.
 
 ### Fixed — CLI `context` command (Qdrant 1.19 + UX)
 
-- **Qdrant 1.19 compatibility**: `searchPointGroups()` → `queryGroups()` con struttura `vector: { name, vector }`.
-- **Import mancanti ripristinati**: `re-ranking.js`, `pattern-detection.js`, `related-concepts.js`, `related-docs.js` ora correttamente importati in `runContext()`.
-- **Grouping**: migrato da server-side (`group_by` in `queryGroups`) a client-side per compatibilità con Qdrant 1.19.1.
-- **Fallback collection**: `resolveCollectionName()` ora legge da `.mcp.json` → `process.env.COLLECTION_NAME` → errore chiaro.
-- **Table alignment**: colonne dinamiche con `padRight()`, header in inglese ("Detected patterns"), spaziatura precisa per File, Descrizione, Progetto, Tecnica.
+- **Qdrant 1.19 compatibility**: `searchPointGroups()` → `queryGroups()` with the `vector: { name, vector }` structure.
+- **Missing imports restored**: `re-ranking.js`, `pattern-detection.js`, `related-concepts.js`, `related-docs.js` are now correctly imported in `runContext()`.
+- **Grouping moved from server-side to client-side** (`group_by` in `queryGroups`) for compatibility with Qdrant 1.19.1.
+- **Collection resolution**: `resolveCollectionName()` now reads `.mcp.json` → `process.env.COLLECTION_NAME` → a clear error.
+- **Table alignment**: dynamic columns via `padRight()`, English headers ("Detected patterns"), correct spacing for File, Description, Project, Technique.
 
 ### Removed — Dead code cleanup
 
-- **Rimosse chiamate a `findPackagePath` e `ensureQdrantRunning`** — funzioni eliminate in refactor precedenti ma ancora invocate.
-- **Rimosso `--vector`, `--embedding-model`, `--embedding-dimensions`** — flag non più necessari con l'architettura attuale.
-- **Rimosso `qdrant-process-manager.js`** — file fantasma che non era più usato (ghost file da v2.3.8).
-- **Unificato `.mcp.json` reading**: helper functions `readMcpConfig`, `resolveCollectionName`, `resolveQdrantUrl` sostituiscono letture manuali sparse.
+- **Removed calls to `findPackagePath` and `ensureQdrantRunning`** — functions deleted in an earlier refactor but still invoked.
+- **Removed `--vector`, `--embedding-model`, `--embedding-dimensions`** — no longer needed by the current architecture.
+- **Removed `qdrant-process-manager.js`** — a ghost file that was no longer used (leftover from v2.3.8).
+- **Unified `.mcp.json` reading**: `readMcpConfig`, `resolveCollectionName`, `resolveQdrantUrl` replace the scattered manual reads.
 
-### Docs — CONFIG-REFERENCE.md (nuovo)
+### Docs — configuration reference, README, and SETUP
 
-- **Nuovo file di riferimento**: tutte le variabili d'ambiente, flag CLI, valori default e esempi in un unico file.
-- **Sezioni**: Configuration variables, CLI flags, MCP env vars, Examples, Troubleshooting.
-- **Setup.md aggiornato**: nuova documentazione su workflow multi-collection, `--collection`, `--force`, e gestione quantizzazione.
+- **New reference file**: every environment variable, CLI flag, default value, and example in one place.
+- **Sections**: Configuration variables, CLI flags, MCP environment variables, Examples, Troubleshooting.
+- **SETUP.md updated** for the multi-collection workflow, `--collection`, `--force`, and quantization management.
+- **README and SETUP re-derived from actual code behavior**: the feature table, the retrieval pipeline, the budgets (4000 code / 2000 docs), and the defaults were re-checked against the sources instead of patched, the "How It Works" diagram was connected end to end, and `--chunk-overlap` is documented with its guard-line semantics (default 0).
+- **New anti-drift contract test `test/docs-consistency.test.js`**: asserts that every documented budget, default, and command matches the current `src/*.js`, so documentation cannot silently fall behind the code.
+
+### Changed — MCP `auto_retrieve` returns chunk content by default
+
+- **`includeContent` now defaults to `true`** (it was `false` in 2.3.8, where most results reached the agent as `content: null` — summaries only). The 4000/2000 token arbiter is the guardrail; set `includeContent: false` explicitly for summaries-only. The default is reflected in the tool schema, the handler default, and the knowledge-instructions help text.
+- **The knowledge-instructions help text was corrected against measured behavior**: the example now matches the new default, and the old "any language works" claim is replaced by what was actually observed — bge-m3 is multilingual but short queries score on exact identifiers: pure conversational phrasing ("what do you know about the ogl library?") returns zero code results in any language. The agent must state library/symbol identifiers, not the intent sentence.
+
+### Changed — MCP `limit` argument actually widens the search
+
+- **Seed slots were hard-wired** (a constant 3 results, max 2 points per project) and the agent-provided `limit` never reached the output — so siblings and second/third relevant files systematically lost their slot when the lexical rescue favored another file.
+- **Monotonic widening (never globally worse by construction)**: `limit` only widens — slots go from the historical 3 up to a cap of 6 (per-project cap 2→3 from `limit ≥ 5`). At the default `limit: 3` behavior is byte-identical to before, and the old top-3 remains a prefix of any wider slice; `limit` never reduces below 3.
+- **The `limit` schema description states the contract honestly**: default 3, larger values only widen (effective max 6), never below 3.
+- **Files**: `src/gsd-qdrant-mcp/index.js` (per-project dedupe and slice now derive from `limit`; schema description updated).
 
 ---
 
