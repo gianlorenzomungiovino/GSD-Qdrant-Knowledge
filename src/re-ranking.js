@@ -587,11 +587,9 @@ module.exports = {
   applySymbolBoost,
   calculateCompositeScore,
   calculateLexicalSignal,
-  estimateTokens,
   trimResultsByTokenBudget,
   sortChunksByPosition,
   formatResultsForOutput,
-  computeFileCoverage,
   formatResultsForTable,
   formatConceptsSection
 };

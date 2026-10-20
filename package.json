@@ -22,7 +22,7 @@
     "cli"
   ],
   "author": "",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/gianlorenzomungiovino/GSD-Qdrant-Knowledge.git"
@@ -58,7 +58,8 @@
     "src/hooks/post-commit.sh",
     "SETUP.md",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "type": "commonjs",
   "bugs": {

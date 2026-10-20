@@ -917,8 +917,6 @@ class GSDKnowledgeSync {
       source: relPath,
       summary: metadata.name || basename(filePath),
       kindDetail: metadata.kindDetail,
-      scope: metadata.scope,
-      workspace: metadata.workspace,
       content: content, // Keep full content for reference
       signatures: signatures, // Only signatures for embedding
       exports: metadata.exports,
@@ -1033,52 +1031,6 @@ class GSDKnowledgeSync {
     return [`project:${this.projectName}`, `path:${relPath}`, metadata.title ? `title:${metadata.title}` : null, content].filter(Boolean).join('\n');
   }
 
-  buildCodeText(relPath, content, payload) {
-    // Weighted code text: structural elements (signatures/exports/imports) prepended
-    // so CodeBERT gives them more attention — early tokens receive higher positional weight.
-    const MAX_WEIGHTED_HEADER = 2000;   // chars for signatures + exports + imports
-    const MAX_BODY = 4000;              // chars reserved for main content
-    
-    // --- Weighted header: structural elements first ---
-    const sigText = payload.signatures?.join(' | ') || '';
-    const exportText = payload.exports?.length ? `EXPORTS:${payload.exports.join(', ')}` : '';
-    const importText = payload.imports?.length ? `IMPORTS:${payload.imports.join(', ')}` : '';
-    
-    let headerParts = [sigText, exportText, importText].filter(Boolean);
-    
-    // Only build header if there are structural elements to weight
-    let header = '';
-    if (headerParts.length > 0) {
-      header = 'SIGNATURES:' +
-        (sigText ? `\nsignatures: ${sigText}` : '') +
-        (exportText ? `\nexports: ${exportText.replace('EXPORTS:', '')}` : '') +
-        (importText ? `\nimports: ${importText.replace('IMPORTS:', '')}` : '');
-      
-      // Truncate header to budget
-      if (header.length > MAX_WEIGHTED_HEADER) {
-        header = header.slice(0, MAX_WEIGHTED_HEADER);
-      }
-    }
-    
-    // --- Body: metadata + content summary ---
-    const bodyParts = [
-      `project:${this.projectName}`,
-      `path:${relPath}`,
-      `language:${payload.language}`,
-      `kind:${payload.kindDetail}`,
-      payload.symbolNames?.length ? `symbols:${payload.symbolNames.join(', ')}` : null,
-      payload.comments?.length ? `comments:${payload.comments.slice(0, 10).join(' | ')}` : null,
-    ].filter(Boolean);
-    
-    // Truncate body to budget
-    let body = bodyParts.join('\n');
-    if (body.length > MAX_BODY) {
-      body = body.slice(0, MAX_BODY);
-    }
-    
-    return header + '\n' + body;
-  }
-
   /**
    * Split file content at true declaration boundaries (brace-depth for js-like,
    * indentation for python, labels for bat) — THIN DELEGATE to src/chunk-splitter.js.
@@ -1095,32 +1047,6 @@ class GSDKnowledgeSync {
       splitStrategy: chunk.splitStrategy,
       endBoundary: chunk.endBoundary,
     }));
-  }
-
-  /** Get character position at the start of a given line index */
-  charPositionAtLine(lines, lineIndex) {
-    let pos = 0;
-    for (let i = 0; i < Math.min(lineIndex, lines.length - 1); i++) {
-      pos += lines[i].length + 1; // +1 for newline character
-    }
-    return pos;
-  }
-
-  /** Get line number (1-based) at a given character position */
-  lineNumberAtChar(content, charPos) {
-    let line = 1;
-    for (let i = 0; i < Math.min(charPos, content.length); i++) {
-      if (content[i] === '\n') line++;
-    }
-    return line;
-  }
-
-  /** Count lines in a string */
-  countLines(text) {
-    const nlCount = (text.match(/\n/g) || []).length;
-    // If text doesn't end with newline, the last "line" still counts
-    if (text.length > 0 && !text.endsWith('\n')) return nlCount + 1;
-    return Math.max(nlCount, 1);
   }
 
   /** Generate a unique numeric Qdrant point ID for a chunk of a file */
@@ -1215,8 +1141,6 @@ class GSDKnowledgeSync {
       // File-level metadata (shared across all chunks of the same file)
       summary: metadata.name || basename(filePath),
       kindDetail: metadata.kindDetail,
-      scope: metadata.scope,
-      workspace: metadata.workspace,
       exports: metadata.exports,
       imports: metadata.imports,
       symbolNames: metadata.symbolNames,
@@ -1260,7 +1184,6 @@ class GSDKnowledgeSync {
   async embedText(text) { if (this.pipeline) { const output = await this.pipeline(text, { pooling: 'mean', normalize: true }); return Array.from(output.data); } return this.generatePlaceholderEmbedding(text); }
   extractMetadata(filePath, content) { const metadata = { relativePath: this.toProjectRelative(filePath) }; const titleMatch = content.match(/^#\s+(.+)$/m); if (titleMatch) metadata.title = titleMatch[1].trim(); const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---/); if (frontmatterMatch) { const dateMatch = frontmatterMatch[1].match(/date:\s+(.+)/); if (dateMatch) metadata.date = dateMatch[1].trim(); } return metadata; }
   extractGsdIds(relPath, content) { const matches = new Set(); for (const source of [relPath, content]) { const found = source.match(/\b(M\d{3}|S\d{2}|T\d{2}|R\d{3}|D\d{3})\b/g) || []; found.forEach((m) => matches.add(m)); } return [...matches]; }
-  extractReferencedPaths(content) { return [...new Set(content.match(/[\w./-]+\.[a-z]{2,4}/gi) || [])].slice(0, 20); }
   buildKeywords(relPath, content, ids) { return [...new Set([relPath, ...ids, ...((content.match(/\b[a-zA-Z][a-zA-Z0-9_-]{3,}\b/g) || []).slice(0, 80))].map((value) => value.toLowerCase()))]; }
   detectLanguage(filePath) { const ext = extname(filePath).toLowerCase(); const byExt = { '.js':'javascript','.jsx':'javascript','.mjs':'javascript','.cjs':'javascript','.ts':'typescript','.tsx':'typescript','.py':'python','.rb':'ruby','.php':'php','.go':'go','.rs':'rust','.java':'java','.kt':'kotlin','.cs':'csharp','.swift':'swift','.html':'html','.css':'css','.scss':'scss','.sql':'sql','.sh':'shell','.bash':'shell','.zsh':'shell','.ps1':'powershell','.json':'json','.yaml':'yaml','.yml':'yaml','.vue':'vue','.svelte':'svelte','.astro':'astro' }; return byExt[ext] || ext.replace('.', '') || 'text'; }
   detectScope(relPath) { const path = relPath.replace(/\\/g, '/').toLowerCase(); if (path.includes('/test') || path.includes('.test.') || path.includes('.spec.')) return 'test'; if (path.includes('/scripts/')) return 'script'; if (path.includes('/components/')) return 'component'; if (path.includes('/pages/') || path.includes('/app/')) return 'page'; if (path.includes('/api/') || path.includes('/routes/')) return 'api'; return 'code'; }

@@ -1,0 +1,23 @@
+{
+  "collection": "gsd_test_calibration",
+  "qdrant_url": "http://localhost:6333",
+  "primary_threshold": 0.70,
+  "fallback_threshold": 0.48,
+  "min_passes": 2,
+  "limit": 5,
+  "group_size": 2,
+  "group_scan_limit": 15,
+  "sensitivity_sweep": [
+    { "label": "primary-0.05", "primary_threshold": 0.05 },
+    { "label": "primary-0.30", "primary_threshold": 0.30 },
+    { "label": "primary-0.50", "primary_threshold": 0.50 },
+    { "label": "primary-0.65", "primary_threshold": 0.65 },
+    { "label": "primary-0.85", "primary_threshold": 0.85 },
+    { "label": "primary-0.95", "primary_threshold": 0.95 },
+    { "label": "fallback-0.30", "fallback_threshold": 0.30 },
+    { "label": "fallback-0.60", "fallback_threshold": 0.60 },
+    { "label": "min-passes-1", "min_passes": 1 },
+    { "label": "min-passes-4", "min_passes": 4 },
+    { "label": "limit-1", "limit": 1 }
+  ]
+}

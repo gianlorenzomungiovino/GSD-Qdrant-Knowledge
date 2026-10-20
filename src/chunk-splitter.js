@@ -40,8 +40,8 @@
 const MAX_GUARD_LINES = 3;
 
 // ---------------------------------------------------------------------------
-// Position arithmetic — mirrors the template's charPositionAtLine/lineNumberAtChar
-// (src/gsd-qdrant-template.js:1244-1268) as a prefix table so the packer stays O(n).
+// Position arithmetic — standalone prefix table (cumulative char offsets per line)
+// built once per split so the packer stays O(n); self-contained, no external helpers.
 // ---------------------------------------------------------------------------
 function linePrefixes(lines) {
   const prefixes = new Array(lines.length);

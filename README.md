@@ -209,6 +209,16 @@ The tool exposes an **MCP server** (`gsd-qdrant-mcp`) with the `auto_retrieve` t
 
 During setup, the project automatically registers the server in `.mcp.json` — no manual configuration required.
 
+## License
+
+This project is released under the [Apache-2.0 license](LICENSE).
+
+You're free to reuse, adapt, and ship this tool — including in commercial or rebranded work —
+as long as you keep the credits visible wherever the code is reused or shown. Attribution
+travels with every copy, so forks and rebrands should still name the origin.
+
+*GSD-Qdrant-Knowledge* — https://github.com/gianlorenzomungiovino/GSD-Qdrant-Knowledge
+
 ---
 
 **Useful links:** [Full setup](SETUP.md) · [Changelog](CHANGELOG.md)
