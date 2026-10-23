@@ -1,0 +1,208 @@
+'use strict';
+
+/*
+ * dev/snapshot-capture.js — M003/S02 snapshot engine (S02-T1: capture/fingerprint/guardrail/copy cores).
+ *
+ * Why this exists: M003 measures dev tools on a SNAPSHOT of the real project
+ * collection (D027/D031) instead of fixtures. This module is the reusable
+ * capture/fingerprint/guardrail/copy engine S03's quality tool imports:
+ *
+ * Public interface (stable import contract — S03 imports these EXACTLY):
+ *   captureCollection(client, collection)                    -> async { points, info }
+ *   computeFingerprint(info, points)                        -> pure { pointsCount, idHash, configHash, fingerprint }
+ *   evaluateGuardrail(pointsCount, minPoints = 2000)        -> pure { ok, minPoints, reason }
+ *   copyPointsToDisposable(client, targetName, points, vectorsConfig) -> async (batched copy + finally-delete)
+ *   formatFingerprintLine(fingerprintObj)                   -> pure printable '[snapshot] fingerprint ...' string
+ *
+ * Fingerprint contract (D031 / MEM069): this server's CollectionInfo exposes points_count
+ * and config — NO created_at, so it is deliberately NOT part of the fingerprint. idHash
+ * canonicalizes ids via BigInt(id).toString() sorted NUMERICALLY (the same id may arrive
+ * as number or string across clients — canonical form makes the hash id-form-independent);
+ * configHash is sha256 over JSON.stringify(info.config) with keys recursively sorted
+ * (key insertion order must not change the hash).
+ *
+ * Client call-shape gotchas applied (MEM012 / MEM051): upsert REQUIRES the { points: [...] }
+ * envelope (a bare array → "Invalid PointInsertOperations format"); the scroll loop mirrors
+ * the shipped pagination loop at src/gsd-qdrant-template.js:769-789 (limit/offset/with_vector,
+ * break when next_page_offset is null OR the page is empty). The source collection is READ-ONLY:
+ * captureCollection never issues update/delete/upsert against it, and the copy path only writes
+ * to the disposable target (zero mutation of the source).
+ *
+ * Guardrail: minPoints defaults to 2000 via an explicit ARGUMENT DEFAULT — the QDRANT_MIN_POINTS
+ * env override is read by the CLI main (S02-T2) only, never inside this pure core, so unit tests
+ * stay deterministic and env-free. Below-min is a deliberate exit-2 signal (distinct from errors),
+ * which is why `reason` names BOTH numbers: the report line is machine-greppable.
+ *
+ * Failure modes (loud, never silent):
+ *   - getCollection absent/malformed  -> "getCollection returned no usable CollectionInfo for 'X'"
+ *   - scrolled count != declared      -> "snapshot incomplete: collected N != declared M"
+ *   - non-numeric id                  -> BigInt(id) throws (surfaced verbatim — ids here are numeric uints)
+ *   - copy batch upsert failure       -> error bubbles AFTER the finally-delete cleanup ran
+ * No CLI work runs on import — main is absent in this task (S02-T2 adds the require.main block).
+ *
+ * This is a dev-only module. Zero src/ or test/ changes; no shipped-surface logging touched.
+ */
+
+// The source-of-truth resolver from S01 — S02-T2's zero-argument CLI uses resolveProjectConfig;
+// probeActualQuantization stays available to snapshot consumers (imported unmodified, per S01's contract).
+const resolver = require('./mcp-config-resolver.js');
+const { resolveProjectConfig, probeActualQuantization } = resolver;
+
+const { QdrantClient } = require('@qdrant/js-client-rest');
+const crypto = require('node:crypto');
+
+// Page size for the scroll engine — mirrors the shipped loop shape (its limit was 200;
+// 256 is the documented page ceiling, so fewer round-trips on a 287-point collection).
+const SCROLL_PAGE_LIMIT = 256;
+
+// Upsert batch size for the copy path (server-friendly chunk; the {points:[...]} envelope is MEM012).
+const COPY_BATCH_SIZE = 64;
+
+// Guardrail default — an ARGUMENT DEFAULT, never read from env here (the CLI main owns the override).
+const DEFAULT_MIN_POINTS = 2000;
+
+// ---------------------------------------------------------------------------
+// Capture engine: CollectionInfo once + paged scroll with vectors. READ-ONLY on the
+// source — getCollection + scroll ONLY, never update/delete/upsert.
+// ---------------------------------------------------------------------------
+async function captureCollection(client, collection) {
+  if (!collection) throw new Error('captureCollection: collection name required');
+
+  // One CollectionInfo call: config (for the fingerprint + copy mirror) and points_count
+  // (the declared count the scroll must match — the completeness guard, D031's field).
+  const info = await client.getCollection(collection);
+  if (!info || !info.config || info.points_count == null) {
+    throw new Error(`getCollection returned no usable CollectionInfo for '${collection}'`);
+  }
+
+  // Mirror of the shipped scroll loop (src/gsd-qdrant-template.js:769-789): offset-keyed
+  // paging, terminate when next_page_offset is absent/null OR the page came back empty.
+  const points = [];
+  let offset = null;
+  while (true) {
+    const scrollResult = await client.scroll(collection, {
+      limit: SCROLL_PAGE_LIMIT,
+      offset,
+      with_vector: true,
+    });
+    if (!scrollResult || !Array.isArray(scrollResult.points)) {
+      throw new Error(`scroll returned no points array for '${collection}'`);
+    }
+
+    for (const point of scrollResult.points) {
+      // Verbatim pass-through — ids, payloads, and NAMED-VECTOR objects ({"bge-m3-1024":[...]})
+      // are copied as-is; nothing is re-embedded or reshaped.
+      points.push({ id: point.id, payload: point.payload, vector: point.vector });
+    }
+
+    if (!scrollResult.next_page_offset || scrollResult.points.length === 0) break;
+    offset = scrollResult.next_page_offset;
+  }
+
+  // Completeness guard: the DECLARED count is the contract — a shortfall means the snapshot
+  // silently dropped points (server changed mid-scroll, or the mock/client lied).
+  const declared = Number(info.points_count);
+  if (points.length !== declared) {
+    throw new Error(`snapshot incomplete: collected ${points.length} != declared ${declared}`);
+  }
+
+  return { points, info };
+}
+
+// ---------------------------------------------------------------------------
+// Pure fingerprint cores. sha256 over canonical forms — order- and type-insensitive
+// by construction (sort numerically; BigInt-normalize ids; recursive key sort before stringify).
+// ---------------------------------------------------------------------------
+function sha256Hex(text) {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+// Recursive lexicographic key sort so JSON.stringify output is stable regardless of the
+// key order the server happened to emit. Arrays keep order (JSON arrays are ordered data).
+function sortKeysDeep(value) {
+  if (Array.isArray(value)) return value.map(sortKeysDeep);
+  if (typeof value === 'object' && value !== null) {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = sortKeysDeep(value[key]);
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Fingerprint = (points_count, sorted-canonical-id sha256, config-digest sha256).
+ * @returns { pointsCount, idHash, configHash, fingerprint } where fingerprint is the
+ * printable 'points=<n> ids=<hex> config=<hex>' string.
+ */
+function computeFingerprint(info, points) {
+  const ids = points.map((p) => BigInt(p.id));
+  ids.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)); // numeric sort over BigInts
+  const idHash = sha256Hex(ids.map((v) => v.toString()).join(','));
+
+  const configHash = sha256Hex(JSON.stringify(sortKeysDeep(info.config)));
+
+  const pointsCount = points.length;
+  return {
+    pointsCount,
+    idHash,
+    configHash,
+    fingerprint: `points=${pointsCount} ids=${idHash} config=${configHash}`,
+  };
+}
+
+// Printable single-line report fragment for the CLI/greppable contract.
+function formatFingerprintLine(fingerprintObj) {
+  return `[snapshot] fingerprint ${fingerprintObj.fingerprint}`;
+}
+
+// ---------------------------------------------------------------------------
+// Pure guardrail. minPoints arrives via an explicit ARGUMENT DEFAULT; env reading
+// belongs to the CLI main (S02-T2), never to this core. reason names BOTH numbers
+// so the report line is greppable and self-explanaining.
+// ---------------------------------------------------------------------------
+function evaluateGuardrail(pointsCount, minPoints = DEFAULT_MIN_POINTS) {
+  if (!Number.isFinite(Number(pointsCount)) || !Number.isFinite(Number(minPoints))) {
+    throw new Error(`evaluateGuardrail: non-numeric inputs pointsCount=${pointsCount} minPoints=${minPoints}`);
+  }
+  const n = Number(pointsCount);
+  const min = Number(minPoints);
+  const ok = n >= min;
+  const reason = ok
+    ? `points=${n} >= min=${min} — snapshot large enough to support a quality claim`
+    : `below-min: points=${n} < min=${min} — snapshot too small for any quality claim`;
+  return { ok, minPoints: min, reason };
+}
+
+// ---------------------------------------------------------------------------
+// Copy path: create the disposable target mirrored from info.config.params.vectors
+// (proven live: {"bge-m3-1024":{"size":1024,"distance":"Cosine"}} accepted verbatim),
+// upsert verbatim points in batches of 64 with the {points:[...]} envelope (MEM012),
+// and ALWAYS delete the target in a finally block (zero residue on failure too).
+// ---------------------------------------------------------------------------
+async function copyPointsToDisposable(client, targetName, points, vectorsConfig) {
+  if (!targetName) throw new Error('copyPointsToDisposable: target name required');
+  if (!vectorsConfig) throw new Error('copyPointsToDisposable: vectorsConfig required (mirror info.config.params.vectors)');
+
+  let copied = 0;
+  try {
+    // vectors verbatim — no re-spec, no re-embedding: points keep their existing vectors.
+    await client.createCollection(targetName, { vectors: vectorsConfig });
+    for (let i = 0; i < points.length; i += COPY_BATCH_SIZE) {
+      const batch = points.slice(i, i + COPY_BATCH_SIZE).map((p) => ({ id: p.id, payload: p.payload, vector: p.vector }));
+      await client.upsert(targetName, { points: batch }); // envelope REQUIRED (MEM012)
+      copied += batch.length;
+    }
+  } finally {
+    // Cleanup runs even when an upsert batch throws — the disposable never leaks.
+    await client.deleteCollection(targetName);
+  }
+  return copied;
+}
+
+module.exports = {
+  captureCollection,
+  computeFingerprint,
+  evaluateGuardrail,
+  copyPointsToDisposable,
+  formatFingerprintLine,
+};
