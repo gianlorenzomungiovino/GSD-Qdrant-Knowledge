@@ -1,6 +1,4 @@
 {
-  "collection": "gsd_test_calibration",
-  "qdrant_url": "http://localhost:6333",
   "primary_threshold": 0.70,
   "fallback_threshold": 0.48,
   "min_passes": 2,
