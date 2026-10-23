@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * dev/snapshot-capture.test.js — contract proof for M003/S02/S02-T1 (snapshot engine cores).
+ * dev/snapshot-capture.test.js — contract proof for M003/S02/S02-T1 + S02-T2 (snapshot engine cores
  *
  * Run: node --test dev/snapshot-capture.test.js
  *
@@ -323,4 +323,88 @@ nodeTest.test('missing vectorsConfig throws (copy mirrors info.config.params.vec
     /vectorsConfig required/,
   );
   assert.strictEqual(seen.create.length, 0, 'nothing created');
+});
+
+// ---------------------------------------------------------------------------
+// S02-T2 extended copy contract: OPTIONAL verifyCallback(targetName) runs AFTER the last
+// upsert batch and BEFORE the finally-delete (a throwing callback still gets finally cleanup,
+// which is exactly the seam the LIVE demo relies on); OMITTED keeps behavior identical to
+// the pre-extension 4-arg form — proven here AND by the strict tests above.
+// This recorder mock logs every client call in strict sequence, so the ORDER of the
+// extended contract is pinned (not just per-operation counts).
+// ---------------------------------------------------------------------------
+nodeTest.describe('copyPointsToDisposable: S02-T2 extended verifyCallback contract');
+
+// Shared fixtures for the order tests: a recorder mock that logs EVERY client call in strict
+// sequence (so the ORDER of the extended contract is pinned, not just per-operation counts),
+// and 201 points -> FOUR upsert batches (64/64/64/9), which makes "callback after the
+// LAST batch" distinguishable from "after the first".
+function makeOrderRecorder() {
+  const order = [];
+  const client = {
+    createCollection: (name) => { order.push('create'); },
+    upsert: (name, body) => { order.push('upsert'); },
+    deleteCollection: (name) => { order.push('delete'); },
+  };
+  return { order, client };
+}
+const CALLBACK_VECTORS = { 'bge-m3-1024': { size: 1024, distance: 'Cosine' } };
+const CALLBACK_POINTS = Array.from({ length: 201 }, (_, i) => makePoint(i, `cb-${i}`));
+
+nodeTest.test('callback runs exactly once, after the FINAL batch and BEFORE delete (strict order)', async () => {
+  const { order, client } = makeOrderRecorder();
+  let sawTargetName;
+  let callbackRuns = 0;
+  const callback = (targetName) => {
+    callbackRuns++;
+    sawTargetName = targetName;
+    order.push('verify');
+  };
+
+  await copyPointsToDisposable(client, 'gsd_test_copy_target', CALLBACK_POINTS, CALLBACK_VECTORS, callback);
+
+  // create, 4 batched upserts, THEN verify, THEN delete — verify sits between the last
+  // batch and the cleanup, exactly once, and receives the target name.
+  assert.deepStrictEqual(
+    order,
+    ['create', 'upsert', 'upsert', 'upsert', 'upsert', 'verify', 'delete'],
+    'strict order: callback after the FINAL batch and BEFORE delete — never elsewhere',
+  );
+  assert.strictEqual(callbackRuns, 1, 'callback invoked exactly once');
+  assert.strictEqual(sawTargetName, 'gsd_test_copy_target', 'callback receives the target name');
+});
+
+nodeTest.test('omitted callback keeps behavior identical — no verify step, delete exactly once', async () => {
+  const { order, client } = makeOrderRecorder();
+
+  await copyPointsToDisposable(client, 'gsd_test_copy_target', CALLBACK_POINTS, CALLBACK_VECTORS);
+
+  // Identical to the pre-extension 4-arg sequence: no 'verify' ever appears, cleanup once.
+  assert.deepStrictEqual(order, ['create', 'upsert', 'upsert', 'upsert', 'upsert', 'delete']);
+});
+
+nodeTest.test('throwing async callback still gets finally cleanup; error bubbles intact', async () => {
+  const { order, client } = makeOrderRecorder();
+  const failing = async (targetName) => {
+    // Await FIRST: proves the copy path AWAITS the callback (the live demo's callback
+    // does client.getCollection awaits itself). Then throw — cleanup must still run.
+    await Promise.resolve();
+    order.push('verify');
+    throw new Error('verify callback failed: target points_count mismatch');
+  };
+
+  const points65 = Array.from({ length: 65 }, (_, i) => makePoint(i, 'cb')); // -> 2 batches (64/1)
+  let thrown;
+  try {
+    await copyPointsToDisposable(client, 'gsd_test_copy_fail', points65, CALLBACK_VECTORS, failing);
+  } catch (e) {
+    thrown = e;
+  }
+  assert.ok(thrown instanceof Error, 'callback error must bubble to the caller');
+  assert.match(thrown.message, /verify callback failed/);
+  assert.deepStrictEqual(
+    order,
+    ['create', 'upsert', 'upsert', 'verify', 'delete'],
+    'finally cleanup ran exactly once despite the callback throw — zero residue on the failure path',
+  );
 });

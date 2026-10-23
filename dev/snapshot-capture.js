@@ -11,7 +11,7 @@
  *   captureCollection(client, collection)                    -> async { points, info }
  *   computeFingerprint(info, points)                        -> pure { pointsCount, idHash, configHash, fingerprint }
  *   evaluateGuardrail(pointsCount, minPoints = 2000)        -> pure { ok, minPoints, reason }
- *   copyPointsToDisposable(client, targetName, points, vectorsConfig) -> async (batched copy + finally-delete)
+ *   copyPointsToDisposable(client, targetName, points, vectorsConfig, verifyCallback?) -> async (batched copy + finally-delete; S02-T2 adds the optional verify hook)
  *   formatFingerprintLine(fingerprintObj)                   -> pure printable '[snapshot] fingerprint ...' string
  *
  * Fingerprint contract (D031 / MEM069): this server's CollectionInfo exposes points_count
@@ -37,8 +37,16 @@
  *   - getCollection absent/malformed  -> "getCollection returned no usable CollectionInfo for 'X'"
  *   - scrolled count != declared      -> "snapshot incomplete: collected N != declared M"
  *   - non-numeric id                  -> BigInt(id) throws (surfaced verbatim — ids here are numeric uints)
+ *   - verifyCallback throw           -> routes through the same finally cleanup (disposable still deleted); error bubbles after cleanup
  *   - copy batch upsert failure       -> error bubbles AFTER the finally-delete cleanup ran
- * No CLI work runs on import — main is absent in this task (S02-T2 adds the require.main block).
+ * No CLI work runs on import — the require.main === module guard at the bottom only
+ * fires when this file IS the entrypoint (`node dev/snapshot-capture.js` from the project
+ * root, zero arguments per D029); importers (S03, tests, demos) see only the five contract
+ * exports. The CLI path is capture-only (getCollection + scroll — zero mutation of the live
+ * collection). Exit-code contract downstream slices branch on:
+ *   0 = guard passed, 1 = actionable error on stderr, 2 = DELIBERATE below-min guardrail
+ *   (a planned outcome — the snapshot exists but cannot support a quality claim — distinct
+ *   from errors so branches never mistake a connection failure for "collection too small").
  *
  * This is a dev-only module. Zero src/ or test/ changes; no shipped-surface logging touched.
  */
@@ -178,8 +186,13 @@ function evaluateGuardrail(pointsCount, minPoints = DEFAULT_MIN_POINTS) {
 // (proven live: {"bge-m3-1024":{"size":1024,"distance":"Cosine"}} accepted verbatim),
 // upsert verbatim points in batches of 64 with the {points:[...]} envelope (MEM012),
 // and ALWAYS delete the target in a finally block (zero residue on failure too).
+// S02-T2 extension: an OPTIONAL verifyCallback(targetName) runs AFTER the last upsert
+// batch and BEFORE the finally-delete — a failing verification throws INSIDE the try,
+// so the finally cleanup still runs and the disposable never leaks. Omitting the
+// callback keeps pre-extension behavior exactly (create, batched upserts, deleteCollection
+// exactly once), so every pre-extension test passes unchanged.
 // ---------------------------------------------------------------------------
-async function copyPointsToDisposable(client, targetName, points, vectorsConfig) {
+async function copyPointsToDisposable(client, targetName, points, vectorsConfig, verifyCallback) {
   if (!targetName) throw new Error('copyPointsToDisposable: target name required');
   if (!vectorsConfig) throw new Error('copyPointsToDisposable: vectorsConfig required (mirror info.config.params.vectors)');
 
@@ -191,6 +204,11 @@ async function copyPointsToDisposable(client, targetName, points, vectorsConfig)
       const batch = points.slice(i, i + COPY_BATCH_SIZE).map((p) => ({ id: p.id, payload: p.payload, vector: p.vector }));
       await client.upsert(targetName, { points: batch }); // envelope REQUIRED (MEM012)
       copied += batch.length;
+    }
+    if (verifyCallback) {
+      // Optional verification seam (S02-T2): awaited AFTER the final batch, INSIDE the try,
+      // so a throwing callback still routes through the finally cleanup below.
+      await verifyCallback(targetName);
     }
   } finally {
     // Cleanup runs even when an upsert batch throws — the disposable never leaks.
@@ -206,3 +224,74 @@ module.exports = {
   copyPointsToDisposable,
   formatFingerprintLine,
 };
+
+// ---------------------------------------------------------------------------
+// CLI mode (S02-T2) — zero arguments per D029: run ONLY as
+// `node dev/snapshot-capture.js` from the project root, so the resolver's cwd-relative
+// .mcp.json read resolves THIS project. Capture-only path: getCollection + scroll on the
+// resolved collection, never a write against it.
+// Exit codes: 0 = guard passed | 1 = actionable error (stderr) | 2 = deliberate
+// below-min guardrail. process.exitCode (not process.exit) so all buffered stdout
+// report lines flush before the process ends.
+// ---------------------------------------------------------------------------
+
+// QDRANT_MIN_POINTS override is read HERE, at the CLI boundary — never inside the
+// pure guardrail core. Refuses non-integers rather than silently parseInt-parsing
+// them (parseInt('2000abc') === 2000 would quietly disagree with a garbage override):
+// bad values fall back to the default with a loud, greppable warning line.
+function readMinPointsFromEnvironment() {
+  const raw = process.env.QDRANT_MIN_POINTS;
+  if (raw === undefined) return DEFAULT_MIN_POINTS;
+  const trimmed = String(raw).trim();
+  if (/^-?\d+$/.test(trimmed)) return parseInt(trimmed, 10);
+  process.stdout.write(
+    `[snapshot] WARN QDRANT_MIN_POINTS="${raw}" is not an integer` +
+      ` — falling back to min=${DEFAULT_MIN_POINTS}\n`
+  );
+  return DEFAULT_MIN_POINTS;
+}
+
+async function cliMain() {
+  try {
+    const minPoints = readMinPointsFromEnvironment();
+    const config = await resolveProjectConfig(); // ASYNC in the S01 resolver — must be awaited; shape is { url, collection, declared } (not collectionName/qdrantUrl)
+    // Object form ONLY — `new QdrantClient(string)` is broken in v1.19 (MEM051-adjacent).
+    const client = new QdrantClient({ url: config.url });
+
+    // Capture + fingerprint only — the CLI path never mutates the live collection.
+    const captured = await captureCollection(client, config.collection);
+    const fingerprint = computeFingerprint(captured.info, captured.points);
+
+    // Machine-greppable report lines, exactly the shape S03/S04 branch on:
+    // [snapshot] collection= / points= / fingerprint points= ids= config= / guard= | GUARD+min=
+    process.stdout.write(
+      `[snapshot] collection=${config.collection}\n` +
+        `[snapshot] points=${fingerprint.pointsCount}\n` +
+        `${formatFingerprintLine(fingerprint)}\n`
+    );
+
+    const guard = evaluateGuardrail(fingerprint.pointsCount, minPoints);
+    if (guard.ok) {
+      process.stdout.write(`[snapshot] guard=pass min=${guard.minPoints}\n`);
+      process.exitCode = 0;
+    } else {
+      // Below-min is a DELIBERATE outcome (exit 2), not an error (exit 1): the snapshot
+      // exists, it just cannot support a quality claim. Line names BOTH numbers.
+      process.stdout.write(
+        `[snapshot] GUARD below-min: points=${fingerprint.pointsCount} < min=${guard.minPoints}\n`
+      );
+      process.exitCode = 2;
+    }
+  } catch (err) {
+    // Actionable message on stderr; exit 1 stays distinct from the guardrail exit 2 so
+    // downstream branches never mistake a connection failure for "collection too small".
+    const message =
+      err instanceof Error && err.message ? err.message : `unexpected CLI failure: ${String(err)}`;
+    process.stderr.write(`[snapshot] ERROR: ${message}\n`);
+    process.exitCode = 1;
+  }
+}
+
+if (require.main === module) {
+  cliMain();
+}
