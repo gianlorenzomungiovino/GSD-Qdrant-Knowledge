@@ -119,5 +119,80 @@ async function resolveProjectConfig(startDir) {
 module.exports = {
   parseMcpConfig,
   resolveProjectConfig,
+  probeActualQuantization,
+  formatQuantState,
   MCP_SERVER_KEY,
 };
+
+// ---------------------------------------------------------------------------
+// Live probe + no-argument CLI demo (S01-T2)
+// ---------------------------------------------------------------------------
+
+const { QdrantClient } = require('@qdrant/js-client-rest');
+
+/**
+ * Read the ACTUAL quantization on the live collection, mirroring the shipped
+ * template's read path: src/gsd-qdrant-template.js:194 client.getCollection(name)
+ * and :217 existing?.config?.quantization_config?.turbo. Reading collection
+ * INFO — not the createCollection body-placement issue from MEM058.
+ *
+ * @returns { quantized: boolean, turboBits: string|null }
+ * @throws  collection absent → "collection 'X' does not exist on <url> — create/index it first"
+ * @throws  connection/other failure → underlying error surfaced verbatim
+ */
+async function probeActualQuantization(url, collection) {
+  if (!url) throw new Error('probeActualQuantization: url required');
+  if (!collection) throw new Error('probeActualQuantization: collection required');
+
+  const client = new QdrantClient({ url });
+  let existing;
+  try {
+    existing = await client.getCollection(collection);
+  } catch (err) {
+    const status = err.status ?? err.statusCode ?? err.code;
+    const msg = String(err.message || err);
+    if (status === 404 || /404|not found|does not exist/i.test(msg)) {
+      throw new Error(`collection '${collection}' does not exist on ${url} — create/index it first`);
+    }
+    throw new Error(`collection probe failed on ${url}: ${msg}`);
+  }
+
+  // js-client-rest may hand back an empty object/undefined instead of throwing.
+  if (!existing || !existing.config) {
+    throw new Error(`collection '${collection}' does not exist on ${url} — create/index it first`);
+  }
+
+  const turbo = existing.config.quantization_config?.turbo;
+  return { quantized: Boolean(turbo), turboBits: turbo ? (turbo.bits || 'bits4') : null };
+}
+
+// Deterministic format shared by declared and actual sides: 'none' | 'turbo:bitsN'.
+function formatQuantState(mode, turboBits) {
+  if (!mode || mode === 'none') return 'none';
+  return `${mode}:${turboBits || 'bits4'}`;
+}
+
+if (require.main === module) {
+  (async () => {
+    try {
+      const resolved = await resolveProjectConfig();
+      const declaredStr = formatQuantState(resolved.declared.mode, resolved.declared.turboBits);
+      const actual = await probeActualQuantization(resolved.url, resolved.collection);
+      const actualStr = actual.quantized
+        ? formatQuantState('turbo', actual.turboBits)
+        : 'none';
+
+      process.stdout.write(`[resolve] url=${resolved.url}\n`);
+      process.stdout.write(`[resolve] collection=${resolved.collection}\n`);
+      process.stdout.write(`[resolve] declared=${declaredStr} (from .mcp.json)\n`);
+      process.stdout.write(`[resolve] actual=${actualStr} (from collection info)\n`);
+      if (declaredStr !== actualStr) {
+        process.stdout.write(`[resolve] divergence: declared=${declaredStr} != actual=${actualStr} — collection info is the source of truth on the live server\n`);
+      }
+      process.stdout.write('\n');
+    } catch (err) {
+      process.stdout.write(`[resolve] FAILED: ${String(err.message || err)}\n`);
+      process.exitCode = 1;
+    }
+  })();
+}

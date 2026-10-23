@@ -124,3 +124,14 @@ nodeTest.describe('module exports resolveProjectConfig as a callable interface')
 nodeTest.test('resolveProjectConfig is an exported function', () => {
   assert.strictEqual(typeof resolver.resolveProjectConfig, 'function');
 });
+
+// ---------------------------------------------------------------------------
+// S01-T2 interface contract: probeActualQuantization is exported as a callable
+// async function (no live call here — deterministic test stays server-free).
+// ---------------------------------------------------------------------------
+nodeTest.describe('module exports probeActualQuantization as a callable interface');
+nodeTest.test('probeActualQuantization is an exported async function', () => {
+  assert.strictEqual(typeof resolver.probeActualQuantization, 'function');
+  // An async function's .constructor is the AsyncFunction constructor.
+  assert.strictEqual(resolver.probeActualQuantization.constructor?.name, 'AsyncFunction');
+});
