@@ -63,6 +63,12 @@
  *   CALIBRATION GATES / CALIBRATION BANDS / CALIBRATION SCORE (found/total)
  *   --sensitivity: SENSITIVITY <label> | score x.xx | adversarial-hits N per sweep variant,
  *       re-evaluating the SAME held-out raw hit lists (no re-query), then the proof line.
+ *       The sweep brackets the observable range from both sides: threshold variants move the
+ *       filter, and the limit-1/limit-0 variants move the FINAL LIST (limit 0 empties it
+ *       deterministically, limit 1 truncates it) — so on a duplicate-heavy snapshot where
+ *       every top score sits at the 1.0 ceiling and thresholds cannot move anything, the
+ *       adversarial class still moves through the truncation axis and the proof is honest.
+ *       limit 0 is legal per validateThresholdConfig (non-negative finite, no upper bound).
  *   Exit codes: 0 = measured | 1 = actionable error (config, inputs, proof failure, server)
  *   | 2 = deliberate below-min guardrail. Distinct codes so a branch never mistakes a
  *   connection failure for "collection too small".
