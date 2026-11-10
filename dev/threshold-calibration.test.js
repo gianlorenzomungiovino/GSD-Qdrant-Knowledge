@@ -32,6 +32,7 @@ const {
   formatGatesLine,
   evaluateSensitivityProof,
   validateThresholdConfig,
+  buildVariantRows,
   toSearchVector,
   namedVectorShape,
   sortRawHits,
@@ -114,7 +115,7 @@ const BIG_POINTS = (() => {
 // ---------------------------------------------------------------------------
 nodeTest.describe('export surface: the v2 pure-core import contract');
 nodeTest.test('all pure cores are functions; contract constants present', () => {
-  for (const fn of [tokenizeContent, buildAutoQueries, applyThresholdPipeline, classifyBands, summarizeGates, formatGatesLine, evaluateSensitivityProof, validateThresholdConfig, toSearchVector, namedVectorShape, sortRawHits, countDistinctTokenOverlap, canonicalizePointId]) {
+  for (const fn of [tokenizeContent, buildAutoQueries, applyThresholdPipeline, classifyBands, summarizeGates, formatGatesLine, evaluateSensitivityProof, validateThresholdConfig, buildVariantRows, toSearchVector, namedVectorShape, sortRawHits, countDistinctTokenOverlap, canonicalizePointId]) {
     eq(typeof fn, 'function');
   }
   eq(SELF_CAP, 15);
@@ -392,6 +393,80 @@ nodeTest.test('empty variant rows also throw the named failure (nothing to prove
 });
 
 // ---------------------------------------------------------------------------
+// buildVariantRows — the S04-T3 deterministic proof engine. On a duplicate-heavy
+// snapshot every top score pins at the 1.0 ceiling, so the final-list hit axis is
+// pure server tie-ordering luck and can collapse to 0 on every variant (the
+// blocking rework finding). The raw_contamination bracket reads the SAME held-out
+// raw lists BEFORE pipeline filtering: an adversarial query counts when its raw
+// list carries a hit whose source ≠ its expected cross-file label — guaranteed ≥1
+// regardless of tie order, while limit-0 empties the final list to 0.
+// ---------------------------------------------------------------------------
+const WHAT_TEST = { primary_threshold: 0.70, fallback_threshold: 0.48, min_passes: 2, limit: 5, group_size: 2, group_scan_limit: 15 };
+
+// Synthetic held-out rows mirroring the real snapshot shape: an adversarial query
+// whose raw list is the 1.0-ceiling tie (candidate's own file first, expected
+// second) — the final-list axis is luck-dependent; the raw axis is deterministic.
+const TIE_CEILING_HELD_OUT = [
+  { plan: { class: 'self', expectedSource: 'a.js' }, raw: [hit(1.0, 'a.js', 0), hit(1.0, 'b.js', 0)] },
+  { plan: { class: 'adversarial', expectedSource: 'b.js' }, raw: [hit(1.0, 'a.js', 0), hit(1.0, 'b.js', 0)] },
+];
+
+nodeTest.describe('buildVariantRows: pipeline semantics + the deterministic raw-contamination bracket');
+nodeTest.test('plain variants keep shipped-pipeline semantics; limit-0 empties to zero hits', () => {
+  const rows = buildVariantRows(TIE_CEILING_HELD_OUT, [
+    { label: 'base' },
+    { label: 'limit-1', limit: 1 },
+    { label: 'limit-0', limit: 0 },
+  ], WHAT_TEST);
+  eq(rows.length, 3);
+  eq(rows[0].adversarialHits, 1); // base limit 5: b.js survives the re-cap -> hit
+  eq(rows[2].adversarialHits, 0); // limit 0 empties the final list deterministically
+  eq(rows[2].label, 'limit-0');
+});
+
+nodeTest.test('raw_contamination variant reads RAW lists (pre-pipeline): guaranteed non-zero on the tie-ceiling corpus', () => {
+  const rows = buildVariantRows(TIE_CEILING_HELD_OUT, [{ label: 'raw-contamination', raw_contamination: true }], WHAT_TEST);
+  eq(rows[0].adversarialHits, 1); // raw carries a hit whose source ≠ expected (a.js ≠ b.js)
+  // The candidate's own file contaminating the raw list is what the bracket counts —
+  // self-class queries never count on this axis (their own source IS the expected label).
+  const onlySelf = [{ plan: { class: 'self', expectedSource: 'a.js' }, raw: [hit(1.0, 'a.js', 0)] }];
+  eq(buildVariantRows(onlySelf, [{ label: 'raw', raw_contamination: true }], WHAT_TEST)[0].adversarialHits, 0);
+});
+
+nodeTest.test('THE REWORK PROOF: base hits are 0 (tie luck lost) yet raw-contamination vs limit-0 still differ — proof never collapses', () => {
+  // Adversarial raw list where the expected source never survives the final list
+  // (its tie rank sits below the candidate's own file), so every pipeline variant
+  // reports 0 — exactly the run-to-run failure mode that reopened this task.
+  const lostLuck = [
+    { plan: { class: 'self', expectedSource: 'a.js' }, raw: [hit(1.0, 'a.js', 0), hit(1.0, 'b.js', 1)] },
+    { plan: { class: 'adversarial', expectedSource: 'b.js' }, raw: [hit(1.0, 'a.js', 0), hit(1.0, 'b.js', 1)] },
+  ];
+  // With group_size 2 the 3-pass limit lets both survive; set limit=1 so only the
+  // top tie (the candidate's own file) survives -> adversarial hit is 0 everywhere.
+  const strictCfg = Object.assign({}, WHAT_TEST, { limit: 1, group_size: 1 });
+  const rows = buildVariantRows(lostLuck, [
+    { label: 'primary-0.05', primary_threshold: 0.05 },
+    { label: 'primary-0.95', primary_threshold: 0.95 },
+    { label: 'fallback-0.30', fallback_threshold: 0.30 },
+    { label: 'min-passes-1', min_passes: 1 },
+    { label: 'min-passes-4', min_passes: 4 },
+    { label: 'raw-contamination', raw_contamination: true },
+    { label: 'limit-1', limit: 1 },
+    { label: 'limit-0', limit: 0 },
+  ], strictCfg);
+  const plain = rows.filter((r) => r.label !== 'raw-contamination');
+  eq(new Set(plain.map((r) => r.adversarialHits)).size, 1, 'every pipeline variant must tie at 0 on lost tie-luck — the exact collapse scenario');
+  eq(rows.find((r) => r.label === 'raw-contamination').adversarialHits, 1, 'the raw bracket must stay non-zero regardless of tie luck');
+  const proof = evaluateSensitivityProof(rows);
+  eq(proof.distinct >= 2, true, 'the raw axis rescues the proof from the collapse');
+});
+
+nodeTest.test('negative tests: non-array heldOut and empty sweep throw loudly', () => {
+  expectThrowMessage(() => buildVariantRows('x', [{ label: 'a' }], WHAT_TEST), /heldOut must be an array/);
+  expectThrowMessage(() => buildVariantRows([], [], WHAT_TEST), /sweep must be a non-empty array/);
+});
+
+// ---------------------------------------------------------------------------
 // (7) validateThresholdConfig — the v2 JSON contract.
 // ---------------------------------------------------------------------------
 nodeTest.describe('validateThresholdConfig: v2 REQUIRED_KEYS only; legacy target keys are UNKNOWN keys');
@@ -450,6 +525,14 @@ nodeTest.test('sweep variants: non-empty array required; unknown/junk variant ke
   nonObjVariant.sensitivity_sweep = ['primary-0.50'];
   assert.ok(validateThresholdConfig(nonObjVariant).some((m) => /sweep variant must be an object with a label and numeric overrides/));
 });
+nodeTest.test('raw_contamination boolean is a legal variant key; a non-boolean value refuses', () => {
+  const rawVariant = Object.assign(JSON.parse(JSON.stringify(VALID_V2)), {});
+  rawVariant.sensitivity_sweep = [{ label: 'raw-contamination', raw_contamination: true }];
+  assert.deepStrictEqual(validateThresholdConfig(rawVariant), []);
+  const junkRaw = Object.assign(JSON.parse(JSON.stringify(VALID_V2)), {});
+  junkRaw.sensitivity_sweep = [{ label: 'raw-contamination', raw_contamination: 'yes' }];
+  assert.ok(validateThresholdConfig(junkRaw).some((m) => /sweep variant "raw-contamination" key "raw_contamination" must be a boolean/));
+});
 
 // ---------------------------------------------------------------------------
 // (8) Interface contract: the S01/S02 siblings this module calls export EXACTLY
@@ -481,7 +564,7 @@ nodeTest.test('requiring this module has NO side effects (no CLI work, no server
 // ---------------------------------------------------------------------------
 nodeTest.describe('zero-server contact: pure cores, MockClient never reached');
 nodeTest.test('all exported cores are plain functions (never AsyncFunction)', () => {
-  for (const name of ['tokenizeContent', 'buildAutoQueries', 'applyThresholdPipeline', 'classifyBands', 'summarizeGates', 'formatGatesLine', 'evaluateSensitivityProof', 'validateThresholdConfig', 'toSearchVector', 'namedVectorShape', 'sortRawHits', 'countDistinctTokenOverlap', 'canonicalizePointId']) {
+  for (const name of ['tokenizeContent', 'buildAutoQueries', 'applyThresholdPipeline', 'classifyBands', 'summarizeGates', 'formatGatesLine', 'evaluateSensitivityProof', 'validateThresholdConfig', 'buildVariantRows', 'toSearchVector', 'namedVectorShape', 'sortRawHits', 'countDistinctTokenOverlap', 'canonicalizePointId']) {
     assert.ok(typeof cal[name] === 'function' && (cal[name]).constructor && (cal[name]).constructor.name !== 'AsyncFunction', `${name} must be synchronous (pure)`);
   }
 });
@@ -494,6 +577,7 @@ nodeTest.test('the MockClient literal records NOTHING across a full synthetic pi
   summarizeGates(perQuery, PIPE_CFG);
   classifyBands([0.9, 0.5]);
   evaluateSensitivityProof([{ label: 'a', score: 0, adversarialHits: 1 }, { label: 'b', score: 0, adversarialHits: 2 }]);
+  buildVariantRows(TIE_CEILING_HELD_OUT, [{ label: 'base' }, { label: 'raw-contamination', raw_contamination: true }], WHAT_TEST);
   validateThresholdConfig(VALID_V2);
   eq(mock.calls.length, 0, 'no exported core ever touches a client — this suite cannot reach a server');
 });

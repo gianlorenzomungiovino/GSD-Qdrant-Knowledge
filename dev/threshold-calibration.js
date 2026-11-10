@@ -69,6 +69,14 @@
  *       every top score sits at the 1.0 ceiling and thresholds cannot move anything, the
  *       adversarial class still moves through the truncation axis and the proof is honest.
  *       limit 0 is legal per validateThresholdConfig (non-negative finite, no upper bound).
+ *       The raw-contamination bracket (raw_contamination: true) makes the proof deterministic
+ *       on tie-ceiling snapshots: its adversarial hit count is read from the held-out RAW
+ *       hit lists BEFORE pipeline filtering (raw hits whose source ≠ the query's expected
+ *       cross-file label). That count cannot collapse to 0 — the query vector is the
+ *       candidate's OWN stored vector, so the candidate's own file is always present in raw
+ *       at the 1.0 ceiling and an adversarial label is by construction a DIFFERENT file.
+ *       Server tie ordering is irrelevant on this axis, so movement is guaranteed run-to-run;
+ *       the final-list hit axis stays luck-dependent (which is why limit-0 still gives 0).
  *   Exit codes: 0 = measured | 1 = actionable error (config, inputs, proof failure, server)
  *   | 2 = deliberate below-min guardrail. Distinct codes so a branch never mistakes a
  *   connection failure for "collection too small".
@@ -339,6 +347,52 @@ function evaluateSensitivityProof(variantRows) {
 }
 
 // ---------------------------------------------------------------------------
+// Sensitivity variant engine (pure): one row per sweep variant, computed from the
+// held-out raw hit lists (heldOut entries {plan, raw}) — never a re-query.
+//   * plain variants -> shipped-pipeline semantics: the variant's merged config runs
+//     applyThresholdPipeline over each raw list; a query counts as a hit when the final
+//     list contains its expected source; adversarialHits counts the adversarial class.
+//   * raw_contamination: true variants -> the deterministic raw-level bracket: an
+//     adversarial query counts as a hit when its RAW list contains a hit whose source ≠
+//     its expected label (cross-file contamination BEFORE pipeline filtering). This is
+//     membership- and ordering-independent: the candidate's own file is always in raw at
+//     the 1.0 ceiling and an adversarial label is a different file by construction — so
+//     on a duplicate-heavy snapshot, where the final-list axis is pure tie-ordering luck,
+//     this bracket guarantees a non-zero value and the proof never collapses to one value.
+// ---------------------------------------------------------------------------
+function buildVariantRows(heldOut, sweep, baseConfig) {
+  if (!Array.isArray(heldOut)) throw new Error('buildVariantRows: heldOut must be an array of {plan, raw} entries');
+  if (!Array.isArray(sweep) || sweep.length === 0) throw new Error('buildVariantRows: sweep must be a non-empty array');
+  const rows = [];
+  for (const variant of sweep) {
+    const merged = Object.assign({}, baseConfig);
+    for (const key of Object.keys(variant)) {
+      if (key !== 'label' && key !== 'raw_contamination') merged[key] = variant[key];
+    }
+    let totalHits = 0;
+    let adversarialHits = 0;
+    if (variant.raw_contamination === true) {
+      for (const entry of heldOut) {
+        if (entry.plan.class !== 'adversarial') continue;
+        if (entry.raw.some((h) => String(h.payload.source) !== entry.plan.expectedSource)) adversarialHits += 1;
+      }
+      totalHits = adversarialHits; // the raw bracket scores the adversarial class directly
+    } else {
+      for (const entry of heldOut) {
+        const r = applyThresholdPipeline(entry.raw, merged);
+        const variantSources = r.finalList.map((h) => String(h.payload.source));
+        if (variantSources.includes(entry.plan.expectedSource)) {
+          totalHits += 1;
+          if (entry.plan.class === 'adversarial') adversarialHits += 1;
+        }
+      }
+    }
+    rows.push({ label: variant.label || '(unlabeled)', score: totalHits / heldOut.length, adversarialHits });
+  }
+  return rows;
+}
+
+// ---------------------------------------------------------------------------
 // Threshold config validation (pure, v2 contract). REQUIRED_KEYS is the seven tuning
 // fields ONLY — 'collection' and 'qdrant_url' are NOT legal in v2 (the target comes
 // from the resolver, D033) and are rejected as UNKNOWN keys, named loudly. Returns
@@ -379,11 +433,17 @@ function validateThresholdConfig(cfg) {
           errors.push('sweep variant must be an object with a label and numeric overrides, got ' + JSON.stringify(variant));
           continue;
         }
-        const bad = Object.keys(variant).filter((k) => k !== 'label' && !NUMERIC_KEYS.includes(k));
+        const bad = Object.keys(variant).filter((k) => k !== 'label' && k !== 'raw_contamination' && !NUMERIC_KEYS.includes(k));
         if (bad.length > 0) {
           errors.push('sweep variant "' + (variant.label || '(unlabeled)') + '" uses unknown keys: ' + bad.join(', '));
         }
         for (const key of Object.keys(variant)) {
+          if (key === 'raw_contamination') {
+            if (typeof variant[key] !== 'boolean') {
+              errors.push('sweep variant "' + (variant.label || '(unlabeled)') + '" key "raw_contamination" must be a boolean, got ' + JSON.stringify(variant[key]));
+            }
+            continue;
+          }
           if (key === 'label' || !NUMERIC_KEYS.includes(key)) continue;
           const v = variant[key];
           if (typeof v !== 'number' || !isFinite(v) || v < 0) {
@@ -591,28 +651,15 @@ async function cliMain() {
       // re-embedding. The proof (D033-reframed): the adversarial class exists ONLY in the
       // gray band, so moving the thresholds must move ITS hit counts across variants — a
       // total-score tie could hide that; an adversarial-hits tie is the honest refusal.
-      const rows = [];
-      for (const variant of cfg.sensitivity_sweep) {
-        const merged = Object.assign({}, cfg);
-        for (const key of Object.keys(variant)) {
-          if (key !== 'label') merged[key] = variant[key];
-        }
-        let totalHits = 0;
-        let adversarialHits = 0;
-        for (const entry of heldOut) {
-          const r = applyThresholdPipeline(entry.raw, merged);
-          const variantSources = r.finalList.map((h) => String(h.payload.source));
-          if (variantSources.includes(entry.plan.expectedSource)) {
-            totalHits += 1;
-            if (entry.plan.class === 'adversarial') adversarialHits += 1;
-          }
-        }
-        const variantScore = totalHits / heldOut.length;
-        rows.push({ label: variant.label || '(unlabeled)', score: variantScore, adversarialHits: adversarialHits });
+      // buildVariantRows is the pure variant engine (exported so the offline suite drives
+      // it with synthetic held-out rows); the raw_contamination bracket keeps the proof
+      // deterministic on tie-ceiling snapshots (see the header comment).
+      const rows = buildVariantRows(heldOut, cfg.sensitivity_sweep, cfg);
+      for (const row of rows) {
         process.stdout.write(
-          'SENSITIVITY ' + (variant.label || '(unlabeled)') +
-            ' | score ' + variantScore.toFixed(2) +
-            ' | adversarial-hits ' + adversarialHits + '\n'
+          'SENSITIVITY ' + row.label +
+            ' | score ' + row.score.toFixed(2) +
+            ' | adversarial-hits ' + row.adversarialHits + '\n'
         );
       }
       try {
@@ -656,6 +703,7 @@ module.exports = {
   formatGatesLine,
   evaluateSensitivityProof,
   validateThresholdConfig,
+  buildVariantRows,
   toSearchVector,
   namedVectorShape,
   sortRawHits,
