@@ -20,15 +20,16 @@
       .sans { font-family: "Segoe UI", system-ui, sans-serif; }
       .mono { font-family: "Cascadia Code", Consolas, ui-monospace, monospace; }
       .eyebrow { font-size: 13px; letter-spacing: 3px; fill: #f0abfc; }
-      .title { font-size: 44px; font-weight: 700; letter-spacing: -1px; fill: #e6edf3; }
+      .title { font-size: 40px; font-weight: 700; letter-spacing: -0.02em; fill: #e6edf3; }
       .lede { font-size: 21px; fill: #cbd5e1; }
-      .panelTitle { font-size: 20px; font-weight: 700; fill: #fde68a; }
-      .panelSub { font-size: 14px; fill: #94a3b8; }
-      .arrowCap { font-size: 13px; fill: #67e8f9; }
+      .panelTitle { font-size: 22px; font-weight: 700; fill: #fde68a; }
+      .panelSub { font-size: 16px; fill: #94a3b8; }
+      .arrowCap { font-size: 18px; fill: #67e8f9; }
       .badge { font-size: 14px; fill: #e6edf3; }
+      .badgeTech { font-size: 14px; fill: #f0abfc; }
       .hook { font-size: 18px; font-weight: 700; fill: #67e8f9; }
       .hookSub { font-size: 15px; font-weight: 600; fill: #e2e8f0; letter-spacing: 1.5px; }
-      .foot { font-size: 13px; fill: #64748b; }
+      .foot { font-size: 14px; fill: #94a3b8; }
     </style>
   </defs>
 
@@ -37,64 +38,52 @@
   <rect width="1280" height="640" fill="url(#glow)"/>
 
   <!-- Left column -->
-  <text class="sans eyebrow" x="64" y="92">GSD · QDRANT · MCP</text>
-  <text class="sans title" x="64" y="140">GSD-Qdrant-Knowledge</text>
-  <text class="sans lede" x="64" y="180">Stop AI coding agents reinventing solutions</text>
-  <text class="sans lede" x="64" y="208">that already exist — across every project.</text>
+  <text class="mono title" x="64" y="120">GSD-Qdrant-Knowledge</text>
 
   <!-- Badges -->
   <g>
-    <rect x="64" y="246" width="112" height="34" rx="8" fill="#161b24" stroke="#2a3342"/>
-    <text class="mono badge" x="80" y="269">TurboQuant</text>
-    <rect x="180" y="246" width="122" height="34" rx="8" fill="#161b24" stroke="#2a3342"/>
-    <text class="mono badge" x="196" y="269">BM25 hybrid</text>
-    <rect x="306" y="246" width="64" height="34" rx="8" fill="#161b24" stroke="#2a3342"/>
-    <text class="mono badge" x="322" y="269">MCP</text>
+    <rect x="64" y="168" width="112" height="34" rx="8" fill="#161b24" stroke="#2a3342"/>
+    <text class="mono badge" x="80" y="191">TurboQuant</text>
+    <rect x="180" y="168" width="122" height="34" rx="8" fill="#161b24" stroke="#f0abfc" stroke-opacity="0.45"/>
+    <text class="mono badgeTech" x="196" y="191">BM25 hybrid</text>
+    <rect x="306" y="168" width="64" height="34" rx="8" fill="#161b24" stroke="#2a3342"/>
+    <text class="mono badge" x="322" y="191">MCP</text>
   </g>
 
   <!-- Hook chip -->
-  <rect x="64" y="320" width="300" height="48" rx="10" fill="url(#chip)" stroke="#67e8f9" stroke-opacity="0.5"/>
-  <text class="mono hook" x="84" y="350">auto_retrieve</text>
-  <text class="sans hookSub" x="64" y="392">CONTEXT INJECTED FOR EVERY ANSWER</text>
-  <text class="sans hookSub" x="64" y="416">ZERO MANUAL QUERIES</text>
+  <rect x="64" y="244" width="300" height="48" rx="10" fill="url(#chip)" stroke="#67e8f9" stroke-opacity="0.5"/>
+  <text class="mono hook" x="84" y="274">auto_retrieve</text>
+  <text class="sans hookSub" x="64" y="316">CONTEXT INJECTED FOR EVERY ANSWER</text>
+  <text class="sans hookSub" x="64" y="340">ZERO MANUAL QUERIES</text>
 
   <!-- Footer -->
-  <line x1="64" y1="492" x2="484" y2="492" stroke="#2a3342" stroke-opacity="0.7"/>
-  <text class="mono foot" x="64" y="520">npm i gsd-qdrant-knowledge · Apache-2.0 · Node ≥18</text>
+  <line x1="64" y1="528" x2="484" y2="528" stroke="#2a3342" stroke-opacity="0.7"/>
+  <text class="mono foot" x="64" y="556">npm i gsd-qdrant-knowledge · Apache-2.0 · Node ≥18</text>
 
   <!-- Right column: flow -->
   <g>
-    <rect x="660" y="90" width="556" height="88" rx="12" fill="#12161f" stroke="#2a3342"/>
-    <text class="mono panelTitle" x="692" y="126">.gsd/*.md + source code</text>
-    <text class="mono panelSub" x="692" y="152">all GSD projects · docs &amp; code</text>
+    <rect x="660" y="120" width="556" height="96" rx="12" fill="#12161f" stroke="#2a3342"/>
+    <text class="mono panelTitle" x="692" y="160">.gsd/*.md + source code</text>
+    <text class="mono panelSub" x="692" y="186">all GSD projects · docs &amp; code</text>
 
-    <line x1="686" y1="178" x2="686" y2="226" stroke="#67e8f9" stroke-width="2"/>
-    <path d="M686 226 l-5 -8 l10 0 z" fill="#67e8f9"/>
-    <text class="mono arrowCap" x="712" y="212">lazy delta-sync · hash-gated</text>
+    <line x1="686" y1="216" x2="686" y2="268" stroke="#67e8f9" stroke-width="2"/>
+    <path d="M686 268 l-6 -10 l12 0 z" fill="#67e8f9"/>
+    <text class="mono arrowCap" x="712" y="246">lazy delta-sync · hash-gated</text>
 
-    <rect x="660" y="226" width="556" height="88" rx="12" fill="#12161f" stroke="#2a3342"/>
-    <text class="mono panelTitle" x="692" y="262">Qdrant · per-project collection</text>
-    <text class="mono panelSub" x="692" y="288">TurboQuant vectors · BM25 text index</text>
-    <!-- vector dots motif -->
-    <g fill="#67e8f9" opacity="0.5">
-      <circle cx="1130" cy="250" r="4"/>
-      <circle cx="1158" cy="250" r="4"/>
-      <circle cx="1186" cy="250" r="4"/>
-      <circle cx="1130" cy="276" r="4"/>
-      <circle cx="1158" cy="276" r="4"/>
-      <circle cx="1186" cy="276" r="4"/>
-    </g>
+    <rect x="660" y="268" width="556" height="96" rx="12" fill="#12161f" stroke="#2a3342"/>
+    <text class="mono panelTitle" x="692" y="308">Qdrant · per-project collection</text>
+    <text class="mono panelSub" x="692" y="334">TurboQuant vectors · BM25 text index</text>
 
-    <line x1="686" y1="314" x2="686" y2="362" stroke="#67e8f9" stroke-width="2"/>
-    <path d="M686 362 l-5 -8 l10 0 z" fill="#67e8f9"/>
-    <text class="mono arrowCap" x="712" y="348">semantic + BM25 hybrid union · re-ranking</text>
+    <line x1="686" y1="364" x2="686" y2="416" stroke="#67e8f9" stroke-width="2"/>
+    <path d="M686 416 l-6 -10 l12 0 z" fill="#67e8f9"/>
+    <text class="mono arrowCap" x="712" y="394">semantic + BM25 hybrid · re-rank</text>
 
-    <rect x="660" y="362" width="556" height="88" rx="12" fill="#12161f" stroke="#2a3342"/>
-    <text class="mono panelTitle" x="692" y="398">Full context to the agent</text>
-    <text class="mono panelSub" x="692" y="424">match + ±3 adjacent chunks + head/tail</text>
+    <rect x="660" y="416" width="556" height="96" rx="12" fill="#12161f" stroke="#2a3342"/>
+    <text class="mono panelTitle" x="692" y="456">Full context to the agent</text>
+    <text class="mono panelSub" x="692" y="482">match + ±3 adjacent chunks + head/tail</text>
   </g>
 
-  <text class="mono arrowCap" x="660" y="470">one budget · the match itself never dropped</text>
+  <text class="mono arrowCap" x="660" y="556">one budget · the match never dropped</text>
 
   <!-- Frame -->
   <rect x="0" y="0" width="1280" height="640" fill="none" stroke="#2a3342"/>
