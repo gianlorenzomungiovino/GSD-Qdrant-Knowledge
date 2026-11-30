@@ -10,7 +10,7 @@ An agent that reinvents the wheel every time it switches projects? Not anymore. 
 
 ## How It Works
 
-![Flow: sources → per-project Qdrant collection → agent context](docs/readme-banner.png)
+![Flow: sources → per-project Qdrant collection → agent context](docs/social-banner.png)
 
 Two loops run on their own, and neither needs your attention:
 
