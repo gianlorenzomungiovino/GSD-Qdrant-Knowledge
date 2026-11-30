@@ -4,7 +4,7 @@ GSD-Qdrant Knowledge — Configuration Reference (Default Values)
 CLI FLAGS (primary method — no file needed)
 ================================================================
 
-gsd-qdrant-knowledge setup --turbo-bits bits4 --quantization turbo
+gsd-qdrant-knowledge setup --turbo-bits bits8 --quantization turbo
 
 ================================================================
 DEFAULT VALUES (for reference)
@@ -16,12 +16,14 @@ VECTOR_NAME           = bge-m3-1024
 EMBEDDING_MODEL       = Xenova/bge-m3
 EMBEDDING_DIMENSIONS  = 1024
 QDRANT_QUANTIZATION   = turbo
-QDRANT_TURBO_BITS     = bits4
+QDRANT_TURBO_BITS     = bits8
 QDRANT_TURBO_ALWAYS_RAM = true
 QDRANT_CHUNK_MAX      = 1500
 QDRANT_CHUNK_OVERLAP  = 0
 NOTE: value is now GUARD LINES (max 3) applied ONLY at forced split edges, not character overlap.
 GSD_QDRANT_VERBOSE    = (disabled)
+QDRANT_LEXICAL_LIMIT  = 3   (hybrid BM25 union cap: identifier-bearing chunks added to the pool on lexical-intent queries)
+GSD_QDRANT_COLOR      = auto (always | never override; default follows process.stdout.isTTY)
 
 ================================================================
 CLI FLAGS ↔ VARIABLES
@@ -30,7 +32,7 @@ CLI FLAGS ↔ VARIABLES
 --qdrant-url            → QDRANT_URL (also written to .mcp.json env)
 --collection            → COLLECTION_NAME (also written to .mcp.json env)
 --quantization          → QDRANT_QUANTIZATION (turbo | none)
---turbo-bits            → QDRANT_TURBO_BITS (bits4 | bits2 | bits1_5 | bits1)
+--turbo-bits            → QDRANT_TURBO_BITS (bits8 | bits4)
 --chunk-max             → QDRANT_CHUNK_MAX
 --chunk-overlap         → QDRANT_CHUNK_OVERLAP
 --verbose               → GSD_QDRANT_VERBOSE (1 = enabled)
@@ -51,10 +53,8 @@ TURBOQUANT — WHEN TO USE EACH BITS
 ================================================================
 
 none                             → max accuracy, max space
-bits4 (default, 8x compression)  → good balance, 95.6% recall
-bits2 (16x compression)          → low disk space, slightly lower recall
-bits1_5 (24x compression)        → space-critical, lower recall
-bits1 (32x compression)          → max compression, min recall
+bits8 (default, 4x compression)  → good balance, 95.6% recall
+bits4 (8x compression)           → opt-in, smaller vectors, 95.6% recall
 
 ================================================================
 MCP SERVER — .mcp.json (source of truth)
@@ -71,7 +71,7 @@ The MCP server reads ALL variables from .mcp.json → env:
       "COLLECTION_NAME": "gsd_memory",
       "VECTOR_NAME": "bge-m3-1024",
       "QDRANT_QUANTIZATION": "turbo",
-      "QDRANT_TURBO_BITS": "bits4"
+      "QDRANT_TURBO_BITS": "bits8"
     }
   }
 }

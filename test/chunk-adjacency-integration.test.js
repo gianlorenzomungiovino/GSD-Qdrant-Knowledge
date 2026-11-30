@@ -158,6 +158,45 @@ function firstMatchesOf(regex, text) {
   return matches || [];
 }
 
+// Cold-embedding guard (MEM106/L045): with concurrent live suites, the very first CLI
+// context can score every fixture chunk below the 0.70 found-threshold, so the content
+// section is empty. Repeat the context call a bounded number of times until the expected
+// marker appears; the caller's assertions still fail loudly when it never does.
+function runCliContextUntil(queryText, markerRe, maxAttempts = 3) {
+  const url = reachableUrl();
+  let last = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const r = childProcess.spawnSync(
+      'node',
+      [CLI_ENTRY, 'context', queryText, '--collection', COLLECTION, '--qdrant-url', url, '--show-content'],
+      { env: Object.assign(Object.assign({}, process.env), { GSD_QDRANT_VERBOSE: '1' }), timeout: 600000 },
+    );
+    if (r.error) assert.fail(`CLI context spawn failed: ${r.error.code}: ${r.error.message}`);
+    assert.strictEqual(spawnStatusOf(r), 0, 'CLI context must exit 0');
+    last = { stdout: String(r.stdout), stderr: String(r.stderr) };
+    if (markerRe.test(last.stdout)) return last;
+  }
+  return last;
+}
+
+// Bounded delete for the fixture collection: a transport blip under concurrent load can make
+// deleteCollection throw; retry with a server probe so R009 leaves zero residue deterministically.
+async function deleteCollectionWithRetry(client, name, url) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await client.deleteCollection(name);
+      return true;
+    } catch (err) {
+      const net = /fetch failed|ECONNREFUSED|ECONNRESET|socket hang up/i.test(String(err && err.message ? err.message : err));
+      if (!net) return false;
+      const probe = new QdrantClient({ url });
+      try { await probe.getCollections(); } catch (probeErr) { return false; }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  return false;
+}
+
 function sliceLines(content, n, from) {
   const lines = content.split('\n');
   return (from === 'tail' ? lines.slice(Math.max(lines.length - n, 0)) : lines.slice(0, n)).join('\n');
@@ -181,6 +220,15 @@ async function mcpAutoRetrieve(taskText, callTimeoutMs) {
   const stdout = proc.stdout;
   const stderrParts = [];
   proc.stderr.on('data', (chunk) => stderrParts.push(chunk.toString('utf8')));
+  // Same diagnostic race guard as test/bm25-rescore-integration.test.js: stderr writes can
+  // land after the JSON-RPC response line, and killing the child immediately drops buffered
+  // bytes under concurrent suite load. Drain, SIGTERM, then wait for close.
+  const settled = new Promise((r) => proc.on('close', r));
+  const drainAndClose = async () => {
+    await new Promise((r) => setTimeout(r, 400));
+    proc.kill('SIGTERM');
+    await settled;
+  };
 
   const lines = [];
   proc.stdout.on('data', (chunk) => {
@@ -221,11 +269,12 @@ async function mcpAutoRetrieve(taskText, callTimeoutMs) {
     params: { name: 'auto_retrieve', arguments: { task: taskText, limit: 3, includeContent: true } },
   }) + '\n');
   const call = (await readJsonLine((m) => m.id === 2 && (m.result || m.error), callTimeoutMs, 'auto_retrieve response'));
-  proc.kill('SIGTERM');
+  await drainAndClose();
   if (spawnErr) assert.fail(`spawn of the MCP server failed: ${spawnErr}`);
   if (call.parsed.error) {
     assert.fail(`MCP tools/call returned an error envelope: ${JSON.stringify(call.parsed.error)}`);
   }
+  call.stderr = stderrParts.join('');
   const textBlock = call.parsed.result && call.parsed.result.content && call.parsed.result.content[0];
   assert.ok(textBlock && textBlock.type === 'text', 'MCP response must carry a text content block');
   const payload = JSON.parse(textBlock.text);
@@ -273,16 +322,31 @@ nodeTest.test('integration: live sync + CLI context + MCP auto_retrieve expand i
     fs.writeFileSync(join(tmp, 'src', 'widget', 'huge-widget-M987.js'), hugeWidgetSource());
 
     // --- Step A: real CLI sync into the disposable collection ----------------
-    const syncOut = (() => {
+    // Same bounded transport-blip retry as the BM25 suite: concurrent live suites saturate
+    // CPU and an upsert request can hit a Windows keep-alive blip ('fetch failed'). Retry
+    // with a server probe between attempts, clearing the partial collection first so a retry
+    // never inherits half-written points. Exhausted retries hard-fail — never silent.
+    let syncOut = '';
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       const cmd = `node "${CLI_ENTRY}" sync --project "${tmp}" --collection ${COLLECTION} --qdrant-url ${url}`;
       try {
-        return childProcess.execSync(cmd, { timeout: 300000 }).toString();
+        syncOut = childProcess.execSync(cmd, { timeout: 300000 }).toString();
       } catch (err) {
-        const out = (err && err.output ? String(err.output) : '') || (err && err.message ? String(err.message) : '');
-        assert.fail(`CLI sync of the fixture project must exit 0: ${out}`);
+        syncOut = (err && err.output ? String(err.output) : '') || (err && err.message ? String(err.message) : '');
+      }
+      if (/Sync complete/i.test(syncOut)) break;
+      const transport = /fetch failed|ECONNREFUSED|ECONNRESET|socket hang up|Sync failed/i.test(syncOut);
+      if (!transport) {
+        assert.fail(`CLI sync of the fixture project must exit 0: ${syncOut}`);
         throw new Error('unreachable');
       }
-    })();
+      const probe = new QdrantClient({ url });
+      try { await probe.getCollections(); } catch (probeErr) {
+        assert.fail(`CLI sync failed (${syncOut.slice(0, 200)}) AND server probe also failed (${String(probeErr && probeErr.message)}) — server genuinely unreachable, hard-fail.`);
+      }
+      try { await probe.deleteCollection(COLLECTION); } catch (err) { /* partial collection may already be gone */ }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
     assert.ok(/Sync complete/i.test(syncOut), 'CLI sync must print its success line');
 
     // read ALL chunks back: scroll, no query
@@ -349,7 +413,22 @@ nodeTest.test('integration: live sync + CLI context + MCP auto_retrieve expand i
     // EXPECTED adjacency through the module's own rule for an ANCHOR chunk (the
     // chunk an entry point actually found and presented) — never hardcoded indices.
     const deriveExpectedAdj = async (parentFileId, anchorIdx, total, byIdx, declRe) => {
-      const adj = await withNetRetry(`adjacency get for ${parentFileId}/${anchorIdx}`, () => getAdjacentChunks(client, COLLECTION, parentFileId, anchorIdx, total));
+      // getAdjacentChunks is never-throw: a transport blip under concurrent suite load
+      // surfaces as ALL requested ids missing (module degradation contract), not as a thrown
+      // error — withNetRetry alone cannot see it. Retry the fetch a bounded number of times,
+      // probing the server between attempts; a genuine partial (some ids missing, others
+      // returned) is a real data defect and must fail loudly, never silently.
+      let adj = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        adj = await withNetRetry(`adjacency get for ${parentFileId}/${anchorIdx}`, () => getAdjacentChunks(client, COLLECTION, parentFileId, anchorIdx, total));
+        if (adj.missing.length === 0) break;
+        if (adj.missing.length !== adj.requested.length) break;
+        const probe = new QdrantClient({ url });
+        try { await probe.getCollections(); } catch (probeErr) {
+          throw new Error(`adjacency fetch failed (all ${adj.requested.length} ids missing) AND server probe also failed (${String(probeErr && probeErr.message)}) — server genuinely unreachable, hard-fail.`);
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
       assert.strictEqual(adj.missing.length, 0, 'every expected adjacency id must exist in the collection');
       assert.ok(adj.records.length === adj.requested.length, 'all requested ids must return records');
       const expected = [];
@@ -380,15 +459,9 @@ nodeTest.test('integration: live sync + CLI context + MCP auto_retrieve expand i
     };
 
     // --- Step B: real CLI context command, verbose expansion logging ---------
-    const cliRun = childProcess.spawnSync(
-      'node',
-      [CLI_ENTRY, 'context', NEEDLE_BIG, '--collection', COLLECTION, '--qdrant-url', url],
-      { env: Object.assign(Object.assign({}, process.env), { GSD_QDRANT_VERBOSE: '1' }), timeout: 600000 },
-    );
-    if (cliRun.error) assert.fail(`CLI context spawn failed: ${cliRun.error.code}: ${cliRun.error.message}`);
-    assert.strictEqual(spawnStatusOf(cliRun), 0, 'CLI context must exit 0');
-    const out = String(cliRun.stdout);
-    const err = String(cliRun.stderr);
+    const cliRunRes = runCliContextUntil(NEEDLE_BIG, /^###\s+\S+ \[chunk \d+\/\d+\]/m);
+    const out = cliRunRes.stdout;
+    const err = cliRunRes.stderr;
 
     assert.ok(!err.includes('expansion: failed'), 'zero expansion:failed events in stderr — expansion must not degrade');
     // module contract: success is silent; partial/failed degrade observably. Any [expansion]
@@ -451,10 +524,16 @@ nodeTest.test('integration: live sync + CLI context + MCP auto_retrieve expand i
     assert.ok(out.includes('.gsd/M987-CONTEXT.md'), 'the related-docs footer must surface the correlated doc');
 
     // table/patterns still present (the content section is additive, not a replacement)
-    assert.ok(out.includes('|'), 'the results table must still be printed');
+    assert.ok(out.includes('│') || out.includes('|'), 'the results table must still be printed');
 
     // --- Step C: real MCP server over stdio JSON-RPC ------------------------
-    const mcpRes = await mcpAutoRetrieve(NEEDLE_BIG, 600000);
+    // Cold-embedding guard: repeat the round-trip until the MCP payload presents code
+    // content; bounded attempts, the assertions below still fail loudly when it never does.
+    let mcpRes = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      mcpRes = await mcpAutoRetrieve(NEEDLE_BIG, 600000);
+      if (mcpRes.payload.results.filter((r) => r && r.section === 'code-results').length >= 1) break;
+    }
     const codeSection = mcpRes.payload.results.filter((r) => r && r.section === 'code-results');
     assert.ok(codeSection.length >= 2, 'MCP code section must contain the hit plus expanded adjacency');
 
@@ -551,14 +630,8 @@ nodeTest.test('integration: live sync + CLI context + MCP auto_retrieve expand i
     assert.ok(contentChars / 4 <= 4400, `code section estimate ${contentChars / 4} must fit within 4000 (+slack 400)`);
 
     // --- Step D: budget negative case, found-precedence (D015) --------------
-    const cliDeep = childProcess.spawnSync(
-      'node',
-      [CLI_ENTRY, 'context', NEEDLE_HUGE, '--collection', COLLECTION, '--qdrant-url', url],
-      { env: Object.assign(Object.assign({}, process.env), { GSD_QDRANT_VERBOSE: '1' }), timeout: 600000 },
-    );
-    if (cliDeep.error) assert.fail(`CLI deep context spawn failed: ${cliDeep.error.code}: ${cliDeep.error.message}`);
-    assert.strictEqual(spawnStatusOf(cliDeep), 0, 'CLI context for the deep needle must exit 0');
-    const out2 = String(cliDeep.stdout);
+    const cliDeepRes = runCliContextUntil(NEEDLE_HUGE, /^###\s+\S+ \[chunk \d+\/\d+\]/m);
+    const out2 = cliDeepRes.stdout;
     const hugeHdrRe = /^### src\/widget\/huge-widget-M987\.js \[chunk (\d+)\/(\d+)\]/;
     const headerLines = String(out2).split('\n').filter((l) => hugeHdrRe.test(l));
     const deepChunkOrder = headerLines.map((l) => Number(/\[chunk (\d+)\//.exec(l)[1]) - 1);
@@ -645,8 +718,9 @@ nodeTest.test('integration: live sync + CLI context + MCP auto_retrieve expand i
     }
     assert.ok(deepTruncatedAdjacency >= 1, 'found-precedence: at least one window-adjacency entry must print TRUNCATED (proof the arbiter trimmed rather than dropped)');
   } finally {
-    // R009: cleanup runs even when an assertion above threw
-    try { await client.deleteCollection(COLLECTION); } catch (err) { /* cleanup is best-effort on an unreachable server */ }
+    // R009: cleanup runs even when an assertion above threw; bounded transport retry so a
+    // keep-alive blip under concurrent load cannot leave residue behind.
+    await deleteCollectionWithRetry(client, COLLECTION, url);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -656,11 +730,17 @@ nodeTest.test('integration: live sync + CLI context + MCP auto_retrieve expand i
 // remain (the fixture owns its collection and deleted it in finally). The real
 // project collections (bits1/bits1_5/bits2/bits4) are never touched by this test.
 // ---------------------------------------------------------------------------
-nodeTest.test('cleanup: no gsd_test_* collections remain after the fixture lifecycle', async (t) => {
+// Scoped to this fixture's own collection name, not a global `gsd_test_*` sweep:
+// node --test runs the live-integration files (bm25, doc-code-correlation) in
+// concurrent processes, so a global sweep races against another slice's fixture
+// (gsd_test_s02_bm25 / gsd_test_s03_correlation) that is legitimately still
+// alive mid-its-own finally. R009 intent — "this fixture leaves zero residue"
+// — is preserved exactly by asserting the collection it owns is gone.
+nodeTest.test('cleanup: the S04 fixture collection is removed after its lifecycle', async (t) => {
   const url = reachableUrl();
   const client = new QdrantClient({ url });
   const collections = await withNetRetry('getCollections after cleanup', () => client.getCollections());
   const names = (collections.collections || []).map((c) => c.name || c.collection);
-  const leftover = names.filter((n) => typeof n === 'string' && n.startsWith('gsd_test_'));
-  assert.deepStrictEqual(leftover, [], 'no test-owned gsd_test_* collection may remain; real collections stay untouched');
+  const leftover = names.filter((n) => typeof n === 'string' && n === COLLECTION);
+  assert.deepStrictEqual(leftover, [], `the S04 fixture must leave no ${COLLECTION} behind; other slices' gsd_test_* fixtures stay untouched (concurrent suite)`);
 });

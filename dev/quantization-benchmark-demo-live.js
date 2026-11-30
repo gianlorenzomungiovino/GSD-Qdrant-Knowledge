@@ -19,20 +19,20 @@
  *   [benchmark] GUARD below-min line — and that it created ZERO gsd_test_* collections
  *   (the below-min refusal must not touch the server at all) → [demo] guardrail-exit OK.
  *
- * PART 2 (the five-setting machinery proven on a snapshot that IS above MIN):
+ * PART 2 (the three-setting machinery proven on a snapshot that IS above MIN):
  *   create a deterministic synthetic collection gsd_test_bench_demo_src of 2010 points with a
  *   NAMED vector (benchvec8, size 8, Cosine) from an inline LCG — no model, no embedding —
  *   then read ITS OWN getCollection().config.params.vectors back as the base vectorsConfig, so
  *   the merged copy config is proven derived from live server config and never hardcoded.
  *   Capture it through the S02 module path (assert captured === 2010 === declared), assert the
  *   guardrail passes, then call the benchmark module's runBenchmarkSettings over that snapshot:
- *   assert five rows exist (none, bits4, bits2, bits1_5, bits1), each row's recall-ann-vs-exact
+ *   assert three rows exist (none, bits8, bits4), each row's recall-ann-vs-exact
  *   is in [0,1], each delta-recall-vs-none is a finite number with the 'none' reference row at
  *   exactly 0.00 (reported, never asserted non-zero for the others), storage evidence present,
  *   points === 2010 and probes === min(BENCH_MAX_PROBES, 2010) === 50 → print every BENCH row and
  *   each row's empirically accepted placement line, then [demo] above-min-rows OK.
  *
- * Cleanup: this script's finally deletes the synthetic source on EVERY path (the five benchmark
+ * Cleanup: this script's finally deletes the synthetic source on EVERY path (the three benchmark
  * copies are deleted in the module's own finally, which runs even if an assertion above threw);
  * after cleanup, assert getCollections() shows zero gsd_test_bench_* residue and that gsd_memory's
  * points_count is UNCHANGED from PART 1's declared value ([demo] zero-residue+zero-mutation OK).
@@ -66,7 +66,7 @@ const {
 } = bench;
 
 const MIN_POINTS = 2000;            // mirrors the module's DEFAULT_MIN_POINTS argument default — the demo is env-independent
-const SYNTH_COUNT = MIN_POINTS + 10; // 2010: above MIN on the default guardrail, so the five-setting path actually runs
+const SYNTH_COUNT = MIN_POINTS + 10; // 2010: above MIN on the default guardrail, so the three-setting path actually runs
 const DEMO_SOURCE = COLLECTION_PREFIX + 'demo_src'; // shares the benchmark prefix so the residue check covers it too
 const RESIDUE_PREFIX = 'gsd_test_';  // the startup sweep + PART 1 assertion cover EVERY disposable this run owns
 const CLI_PATH = path.join('dev', 'quantization-benchmark.js'); // spawned relative to the project root
@@ -212,7 +212,7 @@ async function runDemo() {
   out(`[demo] guardrail-exit OK ${guard.reason} (CLI exit 2 with GUARD line, zero collections created)`);
 
   // ---------------------------------------------------------------------------
-  // PART 2 — the five-setting machinery, driven on a snapshot that IS above MIN.
+  // PART 2 — the three-setting machinery, driven on a snapshot that IS above MIN.
   // ---------------------------------------------------------------------------
   out(`[demo] part2 creating '${DEMO_SOURCE}' with ${SYNTH_COUNT} synthetic LCG points (> min=${MIN_POINTS})`);
   await client.createCollection(DEMO_SOURCE, { vectors: DEMO_VECTORS });
@@ -247,7 +247,7 @@ async function runDemo() {
     const merged = buildMergedVectorsConfig(baseVectorsConfig, bits4);
     out(`[demo] merged-config sample (${bits4}): ${JSON.stringify(merged)} (base=${JSON.stringify(baseVectorsConfig)})`);
 
-    // The five-setting measurement runs ENTIRELY inside the module: copies, batched verbatim
+    // The three-setting measurement runs ENTIRELY inside the module: copies, batched verbatim
     // upsert, probe queries, exact-kNN ground truth, recall, deltas, cleanup.
     const expectedProbes = Math.min(BENCH_MAX_PROBES, SYNTH_COUNT);
     const rows = await runBenchmarkSettings(client, demoCap.points, baseVectorsConfig, { maxProbes: BENCH_MAX_PROBES });
@@ -271,7 +271,7 @@ async function runDemo() {
     }
     out(`[demo] above-min-rows OK (${rows.length} settings measured, probes=${expectedProbes}, points=${SYNTH_COUNT})`);
   } finally {
-    // This script owns the synthetic source's cleanup — the five benchmark copies are deleted in
+    // This script owns the synthetic source's cleanup — the three benchmark copies are deleted in
     // the MODULE's finally, which already ran even when an assertion above threw.
     try {
       await client.deleteCollection(DEMO_SOURCE);

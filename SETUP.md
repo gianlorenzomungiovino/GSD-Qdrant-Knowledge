@@ -64,9 +64,11 @@ gsd-qdrant-knowledge setup
 **First run** (no `.mcp.json` exists):
 
 - creates `.mcp.json` with MCP server configuration (`gsd-qdrant`)
-- installs the `.git/hooks/post-commit` hook for auto-sync
-- creates `.gsd/KNOWLEDGE.md` with agent instructions (if it doesn't exist)
+- creates/appends root `AGENTS.md` with auto-retrieve instructions (marker-delimited; preserves any user conventions already in `AGENTS.md`)
+- migrates any legacy instructions block out of `.gsd/KNOWLEDGE.md` (older installs wrote it there; gsd-pi owns/regenerates that file)
 - runs the initial synchronization of `.gsd/` and source code
+
+Auto-sync is **lazy**: retrieval (`auto_retrieve`/`context`) triggers a guarded delta-sync that runs only when no sync is in flight AND files really changed — no git hooks are installed.
 
 **Project already configured** (`.mcp.json` exists):
 
@@ -134,7 +136,7 @@ The `.mcp.json` file contains **all** configuration env vars:
         "COLLECTION_NAME": "my_project",
         "VECTOR_NAME": "bge-m3-1024",
         "QDRANT_QUANTIZATION": "turbo",
-        "QDRANT_TURBO_BITS": "bits4"
+        "QDRANT_TURBO_BITS": "bits8"
       }
     }
   }
@@ -143,22 +145,22 @@ The `.mcp.json` file contains **all** configuration env vars:
 
 **Env fields:**
 
-| Variable              | Default                 | Description                                   |
-| --------------------- | ----------------------- | --------------------------------------------- |
-| `QDRANT_URL`          | `http://localhost:6333` | Qdrant server URL                             |
-| `COLLECTION_NAME`     | `gsd_memory`            | Collection name                               |
-| `VECTOR_NAME`         | `bge-m3-1024`           | Vector name (fixed)                           |
-| `QDRANT_QUANTIZATION` | `turbo`                 | `turbo` or `none`                             |
-| `QDRANT_TURBO_BITS`   | `bits4`                 | TQ bits: `bits4`, `bits2`, `bits1_5`, `bits1` |
+| Variable              | Default                 | Description                                          |
+| --------------------- | ----------------------- | ---------------------------------------------------- |
+| `QDRANT_URL`          | `http://localhost:6333` | Qdrant server URL                                    |
+| `COLLECTION_NAME`     | `gsd_memory`            | Collection name                                      |
+| `VECTOR_NAME`         | `bge-m3-1024`           | Vector name (fixed)                                  |
+| `QDRANT_QUANTIZATION` | `turbo`                 | `turbo` or `none`                                    |
+| `QDRANT_TURBO_BITS`   | `bits8`                 | TQ bits: `bits8` (default, 4x), `bits4` (opt-in, 8x) |
 
 ### CLI flags
 
 CLI flags override `.mcp.json` values only for the duration of the command:
 
-**Example — setup with TurboQuant at 2 bits:**
+**Example — setup with TurboQuant at 8 bits (opt-in 8x compression):**
 
 ```bash
-gsd-qdrant-knowledge setup --turbo-bits bits2
+gsd-qdrant-knowledge setup --turbo-bits bits4
 ```
 
 **Example — remote Qdrant:**
@@ -181,21 +183,27 @@ This writes to `.mcp.json`:
   "COLLECTION_NAME": "my_project",
   "VECTOR_NAME": "bge-m3-1024",
   "QDRANT_QUANTIZATION": "turbo",
-  "QDRANT_TURBO_BITS": "bits4"
+  "QDRANT_TURBO_BITS": "bits8"
 }
 ```
 
 #### CLI flags reference
 
-| Flag              | Default                 | Supported by                                                |
-| ----------------- | ----------------------- | ----------------------------------------------------------- |
-| `--qdrant-url`    | `http://localhost:6333` | `setup`, `sync`, `context`, `status`                        |
-| `--collection`    | `gsd_memory`            | `setup`, `sync`, `context`, `status`, `delete`, `uninstall` |
-| `--turbo-bits`    | `bits4`                 | `setup`                                                     |
-| `--quantization`  | `turbo`                 | `setup`                                                     |
-| `--chunk-max`     | `1500`                  | `setup`                                                     |
-| `--chunk-overlap` | `0`                     | `setup`                                                     |
-| `--help`, `-h`    | —                       | all commands (prints the grouped catalog, exit 0)           |
+| Flag              | Default                 | Supported by                                           |
+| ----------------- | ----------------------- | ------------------------------------------------------ |
+| `--qdrant-url`    | `http://localhost:6333` | `setup`, `sync`, `context`, `status`, `delete`         |
+| `--collection`    | `gsd_memory`            | `setup`, `sync`, `context`, `status`, `uninstall`      |
+| `--turbo-bits`    | `bits8`                 | `setup`, `sync` (index-time knobs)                     |
+| `--quantization`  | `turbo`                 | `setup`, `sync`                                        |
+| `--chunk-max`     | `1500`                  | `setup`, `sync` (index-time knobs)                     |
+| `--chunk-overlap` | `0`                     | `setup`, `sync` (index-time knobs)                     |
+| `--verbose`       | —                       | `context` diagnostics (same as `GSD_QDRANT_VERBOSE=1`) |
+| `--help`, `-h`    | —                       | all commands (prints the grouped catalog, exit 0)      |
+
+> **`--project` vs `--collection` — two different things:**
+>
+> - `--project <path>` (`setup`, `uninstall`, `migrate`): the **project directory** the command acts on (default: cwd). `setup` writes `.mcp.json` + root `AGENTS.md` **there** and indexes that path — its basename tags every point as `project_id`; `uninstall`/`migrate` remove artifacts from there. `sync`, `context`, `status`, `delete` read config from `.mcp.json` in cwd, so run them from inside the project.
+> - `--collection <name>`: **where points live in Qdrant**. Only `setup` persists `COLLECTION_NAME` into `.mcp.json`; `sync`, `context`, `status`, `uninstall` _read_ it, and the flag overrides only that single run. Different projects can share one collection — points stay separated by `project_id`.
 
 > **Note:** `--chunk-overlap` (and the `QDRANT_CHUNK_OVERLAP` env var) value is **guard LINES**, not character overlap: it is the number of tail lines carried into the start of the next chunk, applied **only at forced split edges** (chunks whose payload marker is `end_boundary: "forced"` — cut at a newline because no true boundary fit within `--chunk-max`). Clean boundaries never carry a guard. The value is capped at 3 lines effective; `0` (the default) means no overlap.
 
@@ -248,7 +256,7 @@ gsd-qdrant-knowledge setup --qdrant-url http://remote:6333 --collection new_coll
 ```bash
 gsd-qdrant-knowledge status
 
-🔍 GSD-Qdrant — Status
+🔍 GSD-Qdrant-Knowledge — Status
 
 Collection:
   Name       : gsd_memory
@@ -256,7 +264,7 @@ Collection:
   Vectors    : 1024
   Distance   : COSINE
   Shards     : 1
-  Quantization: Turbo (bits2, 16x)
+  Quantization: Turbo (bits8, 4x)
 
   Segments:
     dense: 224 points
@@ -276,16 +284,14 @@ MCP Server: configured
 gsd-qdrant-knowledge delete old_collection
 ```
 
-### TurboQuant (Qdrant 1.18+)
+### TurboQuant (Qdrant 1.20+)
 
-TurboQuant quantization is **enabled by default**. It offers:
+TurboQuant quantization is **enabled by default** (`bits8`). It offers:
 
-| Value     | Compression | Recall |
-| --------- | ----------- | ------ |
-| `bits4`   | 8x          | 95.6%  |
-| `bits2`   | 16x         | 95.6%  |
-| `bits1_5` | 24x         | ~94.5% |
-| `bits1`   | 32x         | ~93.0% |
+| Value   | Compression | Recall |
+| ------- | ----------- | ------ |
+| `bits8` | 4x          | 95.6%  |
+| `bits4` | 8x          | 95.6%  |
 
 To disable: `QDRANT_QUANTIZATION=none`
 
@@ -317,10 +323,9 @@ System (installed once via npm):
 └── gsd-qdrant-mcp        (MCP server — bin entry)
 
 Project (minimal config, zero JS):
+├── AGENTS.md             (auto-retrieve instructions, marker-delimited)
 ├── .mcp.json             (MCP config — source of truth)
-├── .git/hooks/post-commit (auto-sync hook)
 └── .gsd/
-    ├── KNOWLEDGE.md       (agent instructions)
     └── .qdrant-sync-state.json (local sync state)
 ```
 

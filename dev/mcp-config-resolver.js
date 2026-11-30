@@ -18,7 +18,7 @@
  *
  * Declared-quantization semantics (mirrors the shipped template constructor):
  *   - declared.mode defaults to 'none' when QDRANT_QUANTIZATION is absent.
- *   - declared.turboBits defaults to 'bits4' ONLY when mode === 'turbo'; otherwise null.
+ *   - declared.turboBits defaults to 'bits8' ONLY when mode === 'turbo'; otherwise null.
  *   - The value is passed through verbatim (no whitelist here) so the dev report stays
  *     honest about what the config declares; validity is judged against ACTUAL truth, not
  *     rejected at parse time.
@@ -41,7 +41,7 @@ const MCP_SERVER_KEY = 'gsd-qdrant';
 
 // Which config fields may be absent (and why), vs which are required.
 const DEFAULT_MODE = 'none';
-const DEFAULT_TURBO_BITS = 'bits4';
+const DEFAULT_TURBO_BITS = 'bits8';
 
 // ---------------------------------------------------------------------------
 // Pure core: an .mcp.json document (as text) -> resolved config object.
@@ -136,6 +136,11 @@ const { QdrantClient } = require('@qdrant/js-client-rest');
  * and :217 existing?.config?.quantization_config?.turbo. Reading collection
  * INFO — not the createCollection body-placement issue from MEM058.
  *
+ * Reference baseline for the quality/recall claim: the recall tables published by
+ * Qdrant (the bits8 default sits close to float16; lower-bit variants are opt-in
+ * there) are the external baseline this probe cites, while the ANN-vs-exact delta
+ * is still measured internally against the brute-force baseline.
+ *
  * @returns { quantized: boolean, turboBits: string|null }
  * @throws  collection absent → "collection 'X' does not exist on <url> — create/index it first"
  * @throws  connection/other failure → underlying error surfaced verbatim
@@ -163,13 +168,13 @@ async function probeActualQuantization(url, collection) {
   }
 
   const turbo = existing.config.quantization_config?.turbo;
-  return { quantized: Boolean(turbo), turboBits: turbo ? (turbo.bits || 'bits4') : null };
+  return { quantized: Boolean(turbo), turboBits: turbo ? (turbo.bits || 'bits8') : null };
 }
 
 // Deterministic format shared by declared and actual sides: 'none' | 'turbo:bitsN'.
 function formatQuantState(mode, turboBits) {
   if (!mode || mode === 'none') return 'none';
-  return `${mode}:${turboBits || 'bits4'}`;
+  return `${mode}:${turboBits || 'bits8'}`;
 }
 
 if (require.main === module) {

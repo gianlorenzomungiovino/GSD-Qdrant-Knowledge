@@ -22,7 +22,7 @@ const nodeTest = require('node:test');
 const assert = require('node:assert');
 const eq = assert.strictEqual; // node:assert has no .eq — bind the strict-equality name once
 
-const cal = require('./threshold-calibration.js');
+const cal = require('../dev/threshold-calibration.js');
 const {
   tokenizeContent,
   buildAutoQueries,
@@ -540,14 +540,14 @@ nodeTest.test('raw_contamination boolean is a legal variant key; a non-boolean v
 // ---------------------------------------------------------------------------
 nodeTest.describe('interface contract: sibling exports this module depends on');
 nodeTest.test('mcp-config-resolver.js exposes the resolver API this module calls', () => {
-  const resolver = require('./mcp-config-resolver.js');
+  const resolver = require('../dev/mcp-config-resolver.js');
   for (const name of ['resolveProjectConfig', 'parseMcpConfig']) {
     eq(typeof resolver[name], 'function', `resolver export: ${name}`);
   }
   eq(resolver.MCP_SERVER_KEY, 'gsd-qdrant');
 });
 nodeTest.test('snapshot-capture.js exposes the snapshot engine this module calls', () => {
-  const capture = require('./snapshot-capture.js');
+  const capture = require('../dev/snapshot-capture.js');
   for (const name of ['captureCollection', 'computeFingerprint', 'evaluateGuardrail', 'formatFingerprintLine']) {
     eq(typeof capture[name], 'function', `snapshot export: ${name}`);
   }

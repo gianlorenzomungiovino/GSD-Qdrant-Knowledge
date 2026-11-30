@@ -12,7 +12,12 @@
   },
   "scripts": {
     "postinstall": "node src/install-model.js",
-    "test": "node --test"
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.js\"",
+    "bench": "node dev/quantization-benchmark.js",
+    "calibrate": "node dev/threshold-calibration.js",
+    "demo:live": "node dev/snapshot-demo-live.js",
+    "demo:bench-live": "node dev/quantization-benchmark-demo-live.js",
+    "demo:calibrate-live": "node dev/threshold-calibration-demo-live.js"
   },
   "keywords": [
     "gsd",
@@ -28,12 +33,14 @@
     "url": "git+https://github.com/gianlorenzomungiovino/GSD-Qdrant-Knowledge.git"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
-    "@qdrant/js-client-rest": "^1.19.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@qdrant/js-client-rest": "^1.20.0",
     "@xenova/transformers": "^2.17.2",
-    "better-sqlite3": "^13.0.3",
-    "sql.js": "^1.14.2",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
+  },
+  "overrides": {
+    "undici": "^7.30.2",
+    "sharp": "^0.35.5"
   },
   "engines": {
     "node": ">=18"
@@ -47,15 +54,13 @@
     "src/chunk-expander.js",
     "src/intent-detector.js",
     "src/knowledge-instructions.js",
+    "src/bm25-rescore.js",
     "src/re-ranking.js",
     "src/pattern-detection.js",
     "src/related-concepts.js",
     "src/related-docs.js",
     "src/query-cache.js",
     "src/install-model.js",
-    "src/hooks/post-commit.bat",
-    "src/hooks/post-commit.ps1",
-    "src/hooks/post-commit.sh",
     "SETUP.md",
     "README.md",
     "CHANGELOG.md",

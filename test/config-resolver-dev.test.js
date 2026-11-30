@@ -18,7 +18,7 @@
 const nodeTest = require('node:test');
 const assert = require('node:assert');
 
-const resolver = require('./mcp-config-resolver.js');
+const resolver = require('../dev/mcp-config-resolver.js');
 const { parseMcpConfig } = resolver;
 
 // ---------------------------------------------------------------------------
@@ -33,7 +33,7 @@ const FULL_VALID = JSON.stringify({
         QDRANT_URL: 'http://localhost:6333',
         COLLECTION_NAME: 'gsd_memory',
         QDRANT_QUANTIZATION: 'turbo',
-        QDRANT_TURBO_BITS: 'bits4',
+        QDRANT_TURBO_BITS: 'bits8',
       },
     },
   },
@@ -87,7 +87,7 @@ nodeTest.test('full', () => {
   assert.strictEqual(got.url, 'http://localhost:6333');
   assert.strictEqual(got.collection, 'gsd_memory');
   assert.strictEqual(got.declared.mode, 'turbo');
-  assert.strictEqual(got.declared.turboBits, 'bits4');
+  assert.strictEqual(got.declared.turboBits, 'bits8');
 });
 
 nodeTest.describe('parseMcpConfig: loud, named missing-key failures');

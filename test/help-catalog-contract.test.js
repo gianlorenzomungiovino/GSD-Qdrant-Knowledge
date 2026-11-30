@@ -63,7 +63,7 @@ const KNOWN_COMMANDS = ['setup', 'migrate', 'uninstall', 'sync', 'context', 'sta
 // printed one of these (or its banner) before failing. Absence proves the
 // unknown branch never touches the setup path.
 const SETUP_MARKERS = [
-  '🚀 GSD + Qdrant — Project Setup',
+  '🚀 GSD-Qdrant-Knowledge — Project Setup',
   'Initial sync complete',
   'Setup complete.',
 ];

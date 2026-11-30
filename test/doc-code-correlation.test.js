@@ -219,12 +219,32 @@ nodeTest.test('integration: CLI sync into live collection, related-docs finds th
     // --collection passed explicitly, never relying on COLLECTION_NAME from .mcp.json)
     const urlFlag = process.env.QDRANT_URL ? ` --qdrant-url "${process.env.QDRANT_URL}"` : '';
     const cmd = `node src/cli.js sync --project "${tmp}" --collection ${COLLECTION}${urlFlag}`;
+    // Transport-blip retry: live suites run concurrently under `npm test`, so the embedding
+    // pipeline saturates CPU and an upsert request can hit a Windows keep-alive blip
+    // ('fetch failed' / Sync failed). That is a transport fault, not a fixture bug: retry the
+    // sync a bounded number of times, probing the server between attempts and clearing the
+    // partially-synced collection first so a retry never inherits half-written points. A
+    // genuinely unreachable server (probe fails) or an exhausted retry hard-fails — never silent.
     let syncOutput = '';
-    try {
-      syncOutput = childProcess.execSync(cmd, { timeout: 300000 }).toString();
-    } catch (err) {
-      const out = (err && err.output ? String(err.output) : '') || (err && err.message ? String(err.message) : '');
-      assert.fail(`CLI sync of the fixture project must exit 0: ${out}`);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        syncOutput = childProcess.execSync(cmd, { timeout: 300000 }).toString();
+      } catch (err) {
+        syncOutput = (err && err.output ? String(err.output) : '') || (err && err.message ? String(err.message) : '');
+      }
+      if (/Sync complete/i.test(syncOutput)) break;
+      const transport = /fetch failed|ECONNREFUSED|ECONNRESET|socket hang up|Sync failed/i.test(syncOutput);
+      if (!transport) {
+        assert.fail(`CLI sync of the fixture project must exit 0: ${syncOutput}`);
+      }
+      const probe = new QdrantClient({ url });
+      try {
+        await probe.getCollections();
+      } catch (probeErr) {
+        assert.fail(`CLI sync failed (${syncOutput.slice(0, 200)}) AND server probe also failed (${String(probeErr && probeErr.message)}) — server genuinely unreachable, hard-fail.`);
+      }
+      try { await probe.deleteCollection(COLLECTION); } catch (err) { /* partial collection may already be gone */ }
+      await new Promise((r) => setTimeout(r, 1500));
     }
     assert.ok(/Sync complete/i.test(syncOutput), 'CLI sync must print its success line');
 

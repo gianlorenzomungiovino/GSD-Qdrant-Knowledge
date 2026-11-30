@@ -5,10 +5,79 @@ const { promises: fs, existsSync } = require('fs');
 const { join, basename, extname, relative, dirname, resolve } = require('path');
 const crypto = require('crypto');
 const { calculateCompositeScore } = require('./re-ranking');
+const { bm25Rescore, bm25LexicalSearch } = require('./bm25-rescore');
+const { isLexicalIntent } = require('./intent-detector');
 // Boundary-true splitting lives in the pure module src/chunk-splitter.js (S02-T3, D012).
 const { splitCodeContent, splitMarkdownContent } = require('./chunk-splitter');
 
 const QDRANT_URL = process.env.QDRANT_URL || 'http://localhost:6333';
+
+// Transitive connection errors: an idle keep-alive socket to localhost can be reset
+// (ECONNRESET) by the Qdrant server / WSL port forwarder, surfacing as a generic
+// "fetch failed". These are transport-level, not semantic — safe to retry. Server-side
+// errors (Bad Request, 4xx/5xx) are NOT transient and must propagate untouched.
+function isTransientConnectionError(err) {
+  if (!err) return false;
+  const msg = String(err.message || '');
+  const code = String((err.cause && err.cause.code) || err.code || '');
+  return msg === 'fetch failed'
+    || code === 'ECONNRESET' || code === 'ECONNREFUSED' || code === 'ETIMEDOUT' || code === 'ENOTFOUND'
+    || msg === 'socket hang up';
+}
+
+const RETRY_BACKOFF_MS = [250, 500, 1000];
+
+// Per-file sync diagnostics are gated behind GSD_QDRANT_VERBOSE so a normal sync
+// stays quiet and the progress bar updates cleanly at the bottom (the `[sync]` lines
+// used to interleave with the \r bar and scatter it).
+function verboseSync(msg) {
+  if (process.env.GSD_QDRANT_VERBOSE === '1') console.log(msg);
+}
+
+function sleep(ms) { return new Promise((resolveSleep) => setTimeout(resolveSleep, ms)); }
+
+/**
+ * Wrap a QdrantClient method so transient connection resets are retried with backoff.
+ * Real errors (non-transient) and the final retry failure propagate unchanged.
+ */
+function wrapWithConnectionRetry(client, methodName, attempts) {
+  const original = client[methodName];
+  if (typeof original !== 'function') return;
+  const bound = original.bind(client);
+  client[methodName] = async function (...args) {
+    let lastErr;
+    for (let attempt = 0; attempt <= attempts; attempt++) {
+      try {
+        return await bound(...args);
+      } catch (err) {
+        if (!isTransientConnectionError(err) || attempt === attempts) throw err;
+        lastErr = err;
+        await sleep(RETRY_BACKOFF_MS[Math.min(attempt, RETRY_BACKOFF_MS.length - 1)]);
+      }
+    }
+    throw lastErr;
+  };
+}
+
+// Methods the sync/search/MCP paths call on the client. Connection-level retries only.
+const CLIENT_RETRY_METHODS = [
+  'getCollection', 'createCollection', 'deleteCollection', 'createPayloadIndex',
+  'upsert', 'delete', 'scroll', 'count', 'search', 'query', 'retrieve',
+];
+
+// TurboQuant compression vs F32: fp32 = 32 bits per dimension, so the ratio is
+// 32/bitCount. Covers bits8 ('4x'), bits4 ('8x') and the legacy extreme bits
+// still accepted by the server on existing collections (bits2 → '16x',
+// bits1_5 → '~21.3x', bits1 → '32x'). Returns null for unparseable bits values
+// — callers must surface that honestly (never fake a ratio).
+function turboCompressionRatio(bits) {
+  // 'bits1_5' is Qdrant's spelling for 1.5 bits — Number('1_5') is NaN, so the
+  // underscore must become a decimal point before parsing.
+  const n = Number(String(bits || '').replace(/^bits/, '').replace('_', '.'));
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const r = 32 / n;
+  return Number.isInteger(r) ? `${r}x` : `~${r.toFixed(1)}x`;
+}
 
 // Resolve project root from --project argument or fallback to cwd
 function resolveProjectRoot() {
@@ -26,6 +95,21 @@ const STATE_FILE = join(PROJECT_ROOT, '.gsd', '.qdrant-sync-state.json');
 
 const EXCLUDED_DIRS = new Set([
   '.git', 'node_modules', 'vendor', 'bower_components', '.next', 'dist', 'build', 'coverage', '.turbo', '.vercel', '.idea', '.vscode', '.bg-shell', '.gsd', 'gsd-qdrant-knowledge',
+  // Python virtualenvs: vendored site-packages (typing_extensions, anyio, …) are third-party
+  // code with no project value and otherwise drown real source in retrieval results.
+  '.venv', 'venv', '.conda', 'virtualenv', '.virtualenv',
+  // Tool-generated indices/ caches (no project knowledge): GitNexus index, Qdrant storage.
+  '.gitnexus', '.qdrant', '.storage',
+  // Build/output directories across ecosystems (never hand-written source).
+  'out', 'out-tsc', '.output', '.nuxt', '.svelte-kit', '.astro', '.docusaurus', '.expo', '.vite', '.bun',
+  '.cache', '.parcel-cache', '.pnpm', '.pnpm-store', '.yarn', '.yarn-cache', '.npm',
+  // Test/report generators that emit huge, useless artifacts into the KB.
+  'playwright-report', 'test-results', '.nyc_output', '.grunt', 'lib-cov',
+  // Rust / JVM / .NET / Dart / Terraform / iOS build artifacts.
+  'target', '.gradle', '.mvn', 'obj', '.dart_tool', '.terraform', 'Pods',
+  // Python build/cache artifacts.
+  '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', '.eggs', 'develop-eggs', 'downloads',
+  'elm-stuff',
 ]);
 const CODE_EXTENSIONS = new Set([
   '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.py', '.rb', '.php', '.go', '.rs', '.java', '.kt', '.scala', '.cs', '.html', '.css', '.scss', '.sass', '.less', '.sql', '.sh', '.bash', '.zsh', '.ps1', '.vue', '.svelte', '.astro'
@@ -33,8 +117,31 @@ const CODE_EXTENSIONS = new Set([
 const EXCLUDED_FILE_EXTENSIONS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.pdf', '.zip', '.gz', '.tar', '.mp3', '.mp4', '.mov', '.woff', '.woff2', '.ttf', '.env', '.lock', '.log',
   // YAML lockfiles have no semantic value for cross-project retrieval
-  '.yaml', '.yml'
+  '.yaml', '.yml',
+  // Build artifacts / generated maps / temp + backup files
+  '.map', '.tsbuildinfo', '.bak', '.tmp', '.orig', '.rej', '.swp', '.swo', '.lcov', '.pid',
 ]);
+
+// Name-pattern exclusions — needed because the CODE_EXTENSIONS whitelist (.js/.css) lets
+// minified bundles, source maps, and compiler-generated declaration/type files through.
+// Applied in BOTH walkProjectCode and walkProjectDocs so generated noise never enters the KB.
+const EXCLUDED_FILE_PATTERNS = [
+  /\.min\.js$/i, /\.min\.css$/i, /\.bundle\.js$/i,                       // minified / bundled artifacts
+  /\.map$/i,                                                              // source maps
+  /\.d\.ts$/i,                                                            // compiler-generated declaration files
+  /\.generated\./i,                                                      // *.generated.* generators
+  /^npm-debug\.log/i, /^yarn-error\.log/i, /^yarn-debug\.log/i,          // package-manager debug logs
+  /^\.DS_Store$/,
+];
+const LOCKFILE_NAMES = new Set([
+  'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'Cargo.lock', 'composer.lock',
+  'Gemfile.lock', 'poetry.lock', 'uv.lock', 'mix.lock', 'deno.lock', 'npm-shrinkwrap.json',
+]);
+
+function isExcludedFileName(name) {
+  if (LOCKFILE_NAMES.has(name)) return true;
+  return EXCLUDED_FILE_PATTERNS.some((re) => re.test(name));
+}
 
 // GSD files with genuine cross-project value — only these are indexed from .gsd/
 // Everything else (task plans, summaries, slice details, overrides) is project-specific noise.
@@ -66,6 +173,17 @@ const GSD_PROJECT_FILES = new Set([
   'OVERRIDES.md'      // Override metadata — no project value for cross-project embedding
 ]);
 
+/**
+ * Remove HTML-comment marker blocks written by external tools (gsd-qdrant,
+ * gitnexus, …) from a doc's content before it is embedded. AGENTS.md is indexed
+ * like any root doc, but the tool instruction blocks it carries are generic
+ * boilerplate — they must never enter the vector store / cross-project search.
+ * User-authored conventions outside the markers stay embedded.
+ */
+function stripToolMarkerBlocks(content) {
+  return content.replace(/<!-- ([a-z][a-z0-9-]*):start -->[\s\S]*?<!-- \1:end -->/g, '').trim();
+}
+
 class GSDKnowledgeSync {
   constructor(options = {}) {
     // CLI flags override process.env (which overrides defaults)
@@ -73,12 +191,17 @@ class GSDKnowledgeSync {
       QDRANT_URL: options.QDRANT_URL || QDRANT_URL,
       COLLECTION_NAME: options.COLLECTION_NAME || process.env.COLLECTION_NAME || 'gsd_memory',
       QDRANT_QUANTIZATION: options.QDRANT_QUANTIZATION !== undefined ? options.QDRANT_QUANTIZATION : (process.env.QDRANT_QUANTIZATION || 'turbo'),
-      QDRANT_TURBO_BITS: options.QDRANT_TURBO_BITS || process.env.QDRANT_TURBO_BITS || 'bits4',
+      QDRANT_TURBO_BITS: options.QDRANT_TURBO_BITS || process.env.QDRANT_TURBO_BITS || 'bits8',
       QDRANT_CHUNK_MAX: options.QDRANT_CHUNK_MAX || process.env.QDRANT_CHUNK_MAX || '1500',
       QDRANT_CHUNK_OVERLAP: options.QDRANT_CHUNK_OVERLAP || process.env.QDRANT_CHUNK_OVERLAP || '0', // guard lines at forced edges only (R004)
     };
 
     this.client = new QdrantClient({ url: cfg.QDRANT_URL });
+    // Harden transport: retry transient connection resets (e.g. ECONNRESET from an idle
+    // keep-alive socket on Windows/WSL) so a sync never aborts on a single flaky request.
+    for (const methodName of CLIENT_RETRY_METHODS) {
+      wrapWithConnectionRetry(this.client, methodName, RETRY_BACKOFF_MS.length);
+    }
     this.projectName = basename(PROJECT_ROOT);
     this.collectionName = cfg.COLLECTION_NAME;
     // Architecture-fixed values — not configurable
@@ -180,6 +303,11 @@ class GSDKnowledgeSync {
       // model downloaded during npm install is reused — avoids re-downloading.
       env.cacheDir = join(process.env.HOME || process.env.USERPROFILE || '.', '.cache', 'huggingface', 'hub');
       this.pipeline = await pipeline('feature-extraction', this.embeddingModel);
+      // Prime the model: the very first forward pass on a cold Xenova/ONNX bge-m3
+      // can return a zero/garbage vector, which makes the first `context` search
+      // return ZERO results (below threshold) even though matches exist. A dummy
+      // warmup inference here makes the first real query embed correctly.
+      await this.embedText('warmup');
     } catch (err) {
       if (process.env.GSD_QDRANT_VERBOSE === '1') {
         console.warn('⚠️  Transformers not available, using placeholder embeddings');
@@ -201,11 +329,12 @@ class GSDKnowledgeSync {
         await this.client.deleteCollection(collectionName);
         await this.client.createCollection(collectionName, collectionConfig);
         console.log(`[qdrant] Collection ${collectionName} recreated with ${this.vectorName} (${this.embeddingDimensions}-dim). Full re-index required.`);
+        await this.ensureFullTextIndex(collectionName);
 
         // Reset sync state to force full re-index
         try {
-          await fs.mkdir(dirname(STATE_FILE), { recursive: true });
-          await fs.writeFile(STATE_FILE, JSON.stringify({ lastSync: null, indexed: {} }, null, 2));
+          await fs.mkdir(dirname(this._syncStatePath()), { recursive: true });
+          await fs.writeFile(this._syncStatePath(), JSON.stringify({ lastSync: null, indexed: {} }, null, 2));
         } catch (_) {}
         return;
       }
@@ -217,21 +346,26 @@ class GSDKnowledgeSync {
       const existingQuant = existing?.config?.quantization_config?.turbo;
       if (existingQuant) {
         this.quantizationEnabled = true;
-        this.turboBits = existingQuant.bits || 'bits4';
+        this.turboBits = existingQuant.bits || 'bits8';
       } else {
         this.quantizationEnabled = false;
       }
+
+      // Idempotent: create the BM25 full-text index on 'content' ONLY if it is
+      // not already present (payload_schema). Aligning quantization above never
+      // changes this — the existing collection stays the source of truth for bits.
+      await this.ensureFullTextIndex(collectionName, existing.payload_schema);
 
       return;
     } catch (err) {
       if (err.status === 404) {
         console.log(`[qdrant] Creating collection ${collectionName} with ${this.vectorName} (${this.embeddingDimensions}-dim, Cosine)`);
         if (this.quantizationEnabled) {
-          const compressionMap = { bits4: '8x', bits2: '16x', bits1_5: '24x', bits1: '32x' };
-          const comp = compressionMap[this.turboBits] || '8x';
-          console.log(`[qdrant] TurboQuant enabled: ${this.turboBits} (${comp} compression vs F32)`);
+          const comp = turboCompressionRatio(this.turboBits);
+          console.log(`[qdrant] TurboQuant enabled: ${this.turboBits} (${comp || 'compression unknown'} vs F32)`);
         }
         await this.client.createCollection(collectionName, collectionConfig);
+        await this.ensureFullTextIndex(collectionName);
         return;
       }
       throw err;
@@ -250,6 +384,19 @@ class GSDKnowledgeSync {
     };
 
     if (this.quantizationEnabled) {
+      // Creation-time guard: this tool supports bits8 (default) and bits4 (opt-in)
+      // only. Extreme legacy bits (< 4 bits/dim) are still accepted by the server
+      // but retired here — reject loudly instead of silently creating a degraded
+      // collection. Existing legacy collections are untouched (align path never
+      // rebuilds config).
+      if (this.turboBits !== 'bits8' && this.turboBits !== 'bits4') {
+        throw new Error(
+          `Unsupported TurboQuant bits value '${this.turboBits}'.\n` +
+          '   Supported: bits8 (default, 4x compression), bits4 (opt-in, 8x compression).\n' +
+          '   Extreme legacy values (below 4 bits) are accepted by the server but have degraded\n' +
+          '   recall and are retired from this tool.'
+        );
+      }
       config.quantization_config = {
         turbo: {
           bits: this.turboBits,
@@ -259,6 +406,41 @@ class GSDKnowledgeSync {
     }
 
     return config;
+  }
+
+  /**
+   * Ensure a BM25 full-text index on the payload field 'content' (Qdrant 1.20+).
+   * Flat createPayloadIndex form per D041: field_schema { type:'text',
+   * tokenizer:'code', lowercase:true, scoring:{ type:'bm25' } }. This index is the
+   * dependency S02 (server-side re-score) consumes. NEVER throws — if the server
+   * predates full-text/BM25 support or the index already exists, log and continue;
+   * the vector search path keeps working regardless.
+   */
+  async ensureFullTextIndex(collectionName, payloadSchema) {
+    // Skip create+log when a BM25 text index on 'content' already exists
+    // (getCollection().payload_schema.content.params). Re-aligning an existing
+    // collection must not re-issue createPayloadIndex nor print noise on every
+    // setup/sync/context run — the index is additive and already present.
+    const existingContent = payloadSchema && payloadSchema.content;
+    if (existingContent && existingContent.params && existingContent.params.type === 'text'
+        && existingContent.params.scoring && existingContent.params.scoring.type === 'bm25') {
+      return;
+    }
+    try {
+      await this.client.createPayloadIndex(collectionName, {
+        field_name: 'content',
+        field_schema: {
+          type: 'text',
+          tokenizer: 'code',
+          lowercase: true,
+          scoring: { type: 'bm25' },
+        },
+        wait: true,
+      });
+      console.log(`[qdrant] full-text BM25 index on 'content' (tokenizer=code)`);
+    } catch (err) {
+      console.warn(`[qdrant] full-text BM25 index on 'content' skipped: ${err && err.message ? String(err.message) : String(err)}`);
+    }
   }
 
   async syncAll() {
@@ -273,7 +455,8 @@ class GSDKnowledgeSync {
     return `indexed_${type}\x01${relPath}`;
   }
 
-  async syncToGsdMemory() {
+  async syncToGsdMemory(options = {}) {
+    const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
     console.log(`📦 Syncing to unified ${this.collectionName} collection...`);
     const gsdDir = join(PROJECT_ROOT, '.gsd');
     const hasGsdDir = existsSync(gsdDir);
@@ -302,6 +485,7 @@ class GSDKnowledgeSync {
     const projectMdFiles = await this.walkProjectDocs(PROJECT_ROOT);
     const mdFiles = gsdMdFiles.concat(projectMdFiles);
     const codeFiles = await this.walkProjectCode(PROJECT_ROOT);
+    const totalFiles = mdFiles.length + codeFiles.length;
     
     console.log(`📄 Found ${mdFiles.length} documentation files to index`);
     console.log(`💻 Found ${codeFiles.length} code files to index`);
@@ -344,14 +528,18 @@ class GSDKnowledgeSync {
     let docFileIndex = 0;
     for (const filePath of mdFiles) {
       docFileIndex += 1;
-      const content = await fs.readFile(filePath, 'utf8');
-      // Guards: legal boilerplate and near-empty stubs carry no embeddable knowledge.
+      const rawDoc = await fs.readFile(filePath, 'utf8');
+      // Exclude external-tool instruction blocks (gsd-qdrant / gitnexus markers)
+      // so generic boilerplate never enters the vector store; user conventions stay.
+      const content = stripToolMarkerBlocks(rawDoc);
       if (basename(filePath).toUpperCase().startsWith('LICENSE')) {
-        console.log(`[sync] doc skip (license boilerplate): ${this.toProjectRelative(filePath)}`);
+        verboseSync(`[sync] doc skip (license boilerplate): ${this.toProjectRelative(filePath)}`);
+        if (onProgress) onProgress(docFileIndex + fileIndex, totalFiles);
         continue;
       }
       if (content.trim().length < 100) {
-        console.log(`[sync] doc skip (stub <100 chars): ${this.toProjectRelative(filePath)}`);
+        verboseSync(`[sync] doc skip (stub <100 chars): ${this.toProjectRelative(filePath)}`);
+        if (onProgress) onProgress(docFileIndex + fileIndex, totalFiles);
         continue;
       }
       const relPath = this.toProjectRelative(filePath);
@@ -361,20 +549,21 @@ class GSDKnowledgeSync {
       
       // Check if already indexed
       if (syncState[this.indexedFileKey('doc', relPath)]?.hash === hash) {
-        console.log(`[sync] doc skip (unchanged): ${relPath}`);
+        verboseSync(`[sync] doc skip (unchanged): ${relPath}`);
+        if (onProgress) onProgress(docFileIndex + fileIndex, totalFiles);
         continue;
       }
       
-      console.log(`[sync] doc ${docFileIndex}/${mdFiles.length}: ${relPath}`);
+      verboseSync(`[sync] doc ${docFileIndex}/${mdFiles.length}: ${relPath}`);
       
       // Delete old chunks for this file before re-indexing
       await this.deleteOldChunks(id, relPath);
       
       // Chunk the file and index each chunk as a separate point
       const chunks = this.chunkMarkdownContent(content, 6000, 0);
-      console.log(`[sync] doc chunks ${chunks.length} for ${relPath}`);
+      verboseSync(`[sync] doc chunks ${chunks.length} for ${relPath}`);
       const docForcedCuts = chunks.filter((c) => c.endBoundary === 'forced').length;
-      if (docForcedCuts > 0) console.log(`[sync] forced-cuts ${docForcedCuts} for ${relPath}`);
+      if (docForcedCuts > 0) verboseSync(`[sync] forced-cuts ${docForcedCuts} for ${relPath}`);
       
       for (let i = 0; i < chunks.length; i++) {
         const chunkId = this.makeChunkPointId(id, i);
@@ -387,12 +576,14 @@ class GSDKnowledgeSync {
         await this.client.upsert(this.collectionName, { points: [{ id: chunkId, vector: { [this.vectorName]: vector }, payload: chunkPayload }] });
 
         if ((i + 1) % 10 === 0 || i === chunks.length - 1) {
-          console.log(`[sync] doc chunk ${i + 1}/${chunks.length} indexed for ${relPath}`);
+          verboseSync(`[sync] doc chunk ${i + 1}/${chunks.length} indexed for ${relPath}`);
         }
+        if (onProgress) onProgress(docFileIndex + fileIndex - 1 + (i + 1) / chunks.length, totalFiles);
       }
       
       syncState[this.indexedFileKey('doc', relPath)] = { path: relPath, type: 'doc', hash };
       updated += 1;
+      if (onProgress) onProgress(docFileIndex + fileIndex, totalFiles);
     }
     
     // Index code files — chunk into multiple points per file for better semantic granularity.
@@ -405,13 +596,14 @@ class GSDKnowledgeSync {
       const fileStartedAt = Date.now();
       const content = await fs.readFile(filePath, 'utf8');
       const relPath = this.toProjectRelative(filePath);
-      console.log(`[sync] file ${fileIndex}/${codeFiles.length}: ${relPath}`);
+      verboseSync(`[sync] file ${fileIndex}/${codeFiles.length}: ${relPath}`);
       const fileHash = this.hashContent(content);
       seenIds.add(relPath);
       
       // Check if already indexed — skip entire file if hash unchanged
       if (syncState[this.indexedFileKey('code', relPath)]?.hash === fileHash) {
-        console.log(`[sync] skip unchanged: ${relPath}`);
+        verboseSync(`[sync] skip unchanged: ${relPath}`);
+        if (onProgress) onProgress(docFileIndex + fileIndex, totalFiles);
         continue;
       }
 
@@ -423,9 +615,9 @@ class GSDKnowledgeSync {
       // Qdrant requires integer or UUID IDs — we derive numeric chunk IDs by hashing
       // (parentId, chunkIndex) to ensure uniqueness while keeping traceability.
       const chunks = this.chunkFileContent(content, CHUNK_MAX_CHARS, CHUNK_GUARD_LINES);
-      console.log(`[sync] chunks ${chunks.length} for ${relPath}`);
+      verboseSync(`[sync] chunks ${chunks.length} for ${relPath}`);
       const forcedCuts = chunks.filter((c) => c.endBoundary === 'forced').length;
-      if (forcedCuts > 0) console.log(`[sync] forced-cuts ${forcedCuts} for ${relPath}`);
+      if (forcedCuts > 0) verboseSync(`[sync] forced-cuts ${forcedCuts} for ${relPath}`);
       
       for (let i = 0; i < chunks.length; i++) {
         const chunkId = this.makeChunkPointId(parentId, i);
@@ -439,13 +631,15 @@ class GSDKnowledgeSync {
         await this.client.upsert(this.collectionName, { points: [{ id: chunkId, vector: { [this.vectorName]: vector }, payload: chunkPayload }] });
 
         if ((i + 1) % 10 === 0 || i === chunks.length - 1) {
-          console.log(`[sync] chunk ${i + 1}/${chunks.length} indexed for ${relPath}`);
+          verboseSync(`[sync] chunk ${i + 1}/${chunks.length} indexed for ${relPath}`);
         }
+        if (onProgress) onProgress(docFileIndex + fileIndex - 1 + (i + 1) / chunks.length, totalFiles);
       }
       
       syncState[this.indexedFileKey('code', relPath)] = { path: relPath, type: 'code', hash: fileHash };
       updated += 1; // Count as one "file" updated (even though it creates multiple points)
-      console.log(`[sync] file done in ${Date.now() - fileStartedAt}ms: ${relPath}`);
+      verboseSync(`[sync] file done in ${Date.now() - fileStartedAt}ms: ${relPath}`);
+      if (onProgress) onProgress(docFileIndex + fileIndex, totalFiles);
     }
     
     let deleted = await this.deleteMissingPoints(seenIds, syncState);
@@ -461,6 +655,141 @@ class GSDKnowledgeSync {
     
     console.log(`  ✅ Updated ${updated}, deleted ${deleted}`);
     return { total: mdFiles.length + codeFiles.length, updated, deleted };
+  }
+
+  // ─── Lazy delta-sync trigger (R0xx / S05) ────────────────────────────
+  // Cheap staleness probe WITHOUT reading or embedding anything: stat mtime vs
+  // the last sync timestamp, plus detection of files that were deleted since
+  // (their indexed_* keys no longer resolve to an on-disk path). Both checks are
+  // mtime/Set operations only — no hashing, no embedding — so a retrieval trigger
+  // that finds nothing costs ~nothing.
+  // Structural diff — mirrors what `cli sync` does: index files present locally
+  // but not yet indexed, remove files indexed but no longer present, refresh
+  // files touched since the last sync. This is deliberately NOT mtime-only, so
+  // brand-new files are detected even when their mtime is older than lastSync
+  // (Windows 1-second granularity, git checkout preserving mtime, copied files).
+  //
+  // The local set is reconstructed to match sync's skip rules CHEAPLY (no content
+  // read, no embedding): docs skip LICENSE boilerplate by basename and near-empty
+  // stubs by byte size (<100 bytes ≈ sub-100-char stub). Code files are all
+  // indexable (walkProjectCode already prunes exclusions). Keeping the skipped
+  // files out of the set prevents a permanent "change" that would re-sync every
+  // retrieval (sync-storm).
+  async hasFileChangesSinceLastSync() {
+    const state = await this.loadSyncState();
+    if (!state.lastSync) return true; // never synced → needs a sync
+    const lastMs = Date.parse(state.lastSync);
+    if (Number.isNaN(lastMs)) return true;
+
+    const docFiles = await this.walkProjectDocs(PROJECT_ROOT);
+    const codeFiles = await this.walkProjectCode(PROJECT_ROOT);
+
+    const indexedPaths = new Set();
+    for (const [key, val] of Object.entries(state)) {
+      if (key.startsWith('indexed_') && val && val.path) indexedPaths.add(val.path);
+    }
+
+    // Current indexable local set (docs filtered by cheap guards).
+    const localIndexable = new Set();
+    for (const filePath of codeFiles) {
+      localIndexable.add(this.toProjectRelative(filePath));
+    }
+    for (const filePath of docFiles) {
+      if (basename(filePath).toUpperCase().startsWith('LICENSE')) continue;
+      try {
+        const st = await fs.stat(filePath);
+        if (st.size < 100) continue; // near-empty stub: never indexed
+      } catch (_) {
+        continue; // vanished mid-scan
+      }
+      localIndexable.add(this.toProjectRelative(filePath));
+    }
+
+    // 1) Deleted: indexed before but no longer on disk → orphan cleanup needed.
+    for (const rel of indexedPaths) {
+      if (!localIndexable.has(rel)) return true;
+    }
+    // 2) New: present locally and indexable but not yet indexed → embed it.
+    for (const rel of localIndexable) {
+      if (!indexedPaths.has(rel)) return true;
+    }
+    // 3) Modified: content changed since last sync (mtime probe, cheap). The
+    //    content-hash skip inside syncToGsdMemory still avoids needless re-embedding.
+    for (const filePath of [...docFiles, ...codeFiles]) {
+      try {
+        const st = await fs.stat(filePath);
+        if (st.mtimeMs > lastMs) return true;
+      } catch (_) {
+        return true; // vanished mid-scan → treat as change
+      }
+    }
+    return false;
+  }
+
+  // Guarded lazy sync: proceeds ONLY when BOTH conditions hold —
+  //   1. no sync currently in flight, AND
+  //   2. there really are file changes since the last sync.
+  // If either fails, it returns false and does nothing (no repeated sync storms).
+  // silent=true suppresses console.log so MCP stdout (JSON-RPC stream) stays clean;
+  // genuine errors still flow to console.error.
+  async syncIfStale(options = {}) {
+    // Guard 1: no sync in flight. Set the in-process flag synchronously BEFORE
+    // any await so concurrent calls cannot both pass the probe and start two syncs
+    // (single-threaded JS). A live cross-process lock is checked next.
+    if (this._syncInProgress) return false;
+    this._syncInProgress = true;
+    if (await this.isSyncLockHeld()) {
+      this._syncInProgress = false;
+      return false;
+    }
+    await this.acquireSyncLock();
+    const restore = options.silent ? this._suppressStdout() : null;
+    try {
+      // Guard 2: files really changed since the last sync. Both guards must hold
+      // for the sync to proceed; if either fails it is a no-op.
+      if (!(await this.hasFileChangesSinceLastSync())) return false;
+      await this.syncToGsdMemory();
+      return true;
+    } finally {
+      if (restore) restore();
+      await this.releaseSyncLock();
+      this._syncInProgress = false;
+    }
+  }
+
+  _syncLockPath() { return join(PROJECT_ROOT, '.gsd', '.qdrant-sync.lock'); }
+  _syncStatePath() { return STATE_FILE; }
+
+  // True if a sync lock is held by a still-live process (cross-process guard).
+  async isSyncLockHeld() {
+    try {
+      const raw = await fs.readFile(this._syncLockPath(), 'utf8');
+      const pid = Number(raw.trim());
+      if (!Number.isFinite(pid)) return false;
+      process.kill(pid, 0); // throws if the pid is gone
+      return true;
+    } catch (_) {
+      return false; // no lock file, unreadable, or stale pid
+    }
+  }
+
+  // Combined in-flight check: in-process flag OR a live cross-process lock.
+  async isSyncInFlight() {
+    return this._syncInProgress === true || (await this.isSyncLockHeld());
+  }
+
+  async acquireSyncLock() {
+    await fs.writeFile(this._syncLockPath(), String(process.pid));
+  }
+
+  async releaseSyncLock() {
+    try { await fs.unlink(this._syncLockPath()); } catch (_) {}
+  }
+
+  _suppressStdout() {
+    const origLog = console.log;
+    console.log = () => {};
+    return () => { console.log = origLog; };
   }
 
   async searchWithContext(query, options = {}) {
@@ -510,6 +839,70 @@ class GSDKnowledgeSync {
       console.log('[qdrant] searchWithContext: %d raw results in %dms', hits.length, elapsed);
     }
 
+    // Server-side BM25 re-score of the already-fetched candidates (S02-T2, D035).
+    // Monotonic-additive: bm25 only ever adds a bounded term to the composite; the
+    // composite stays the final arbiter and thresholds/budgets are unchanged. The
+    // candidate ids and the raw query text are the same candidates the dense prefetch
+    // already returned. Never throws: a missing full-text index or a failed text
+    // query degrades to an empty map (bm25=0) and logs an observable skipped signal.
+    const bm25CandidateIds = hits.map(hit => hit.id);
+    let bm25Map;
+    try {
+      const rescore = await bm25Rescore(this.client, this.collectionName, bm25CandidateIds, query, {
+        logger: (event) => {
+          if (event && event.kind === 'skipped') {
+            console.error(`[qdrant] bm25 re-score skipped: ${event.reason}`);
+          }
+        },
+      });
+      bm25Map = rescore.map;
+      if (!rescore.skipped) {
+        console.error(`[qdrant] bm25 re-score: ${rescore.reScored} re-scored, 0 skipped`);
+      }
+    } catch (err) {
+      // Defensive belt-and-suspenders: bm25Rescore never throws, but a logger
+      // callback or a client shim must not break the retrieval path. bm25=0 fallback.
+      bm25Map = new Map();
+      console.error(`[qdrant] bm25 re-score skipped: ${err && err.message ? err.message : 'unknown error'}`);
+    }
+
+    // ── Hybrid BM25 union (S05) ──────────────────────────────────────────────
+    // Gated by morphological lexical intent (no hardcoded keywords). On identifier
+    // queries the dense embedding is out-of-theme, so bring identifier-bearing chunks
+    // into the pool via an autonomous BM25 query (no has_id). Added before the
+    // composite/threshold so they flow through the same ranking; norm score is high for
+    // the top lexical hits so they pass the primary threshold. Capped at
+    // QDRANT_LEXICAL_LIMIT (default 3) to keep context lean. Never-throw degrade to 0.
+    if (isLexicalIntent(query)) {
+      const lexLimit = parseInt(process.env.QDRANT_LEXICAL_LIMIT || '3', 10);
+      const denseIds = new Set(hits.map((h) => h.id));
+      try {
+        const lex = await bm25LexicalSearch(this.client, this.collectionName, query, lexLimit, {
+          logger: (event) => {
+            if (event && event.kind === 'lexical-skipped') {
+              console.error(`[qdrant] bm25 lexical search skipped: ${event.reason}`);
+            }
+          },
+        });
+        if (!lex.skipped) {
+          let added = 0;
+          for (const lp of lex.points) {
+            if (!denseIds.has(lp.id)) {
+              hits.push({ id: lp.id, payload: lp.payload, score: lp.norm });
+              added += 1;
+            }
+            // Carry BM25 for NEW ids only — never clobber the dense re-score contribution.
+            if (!bm25Map.has(lp.id)) bm25Map.set(lp.id, lp.norm);
+          }
+          if (process.env.GSD_QDRANT_VERBOSE === '1') {
+            console.error(`[qdrant] bm25 lexical union: +${added} identifier-bearing (lexical intent)`);
+          }
+        }
+      } catch (err) {
+        console.error(`[qdrant] bm25 lexical search skipped: ${err && err.message ? err.message : 'unknown error'}`);
+      }
+    }
+
     // Compute composite scores for unified ranking (same formula as CLI and MCP)
     const scoredHits = hits.map(hit => {
       const payload = hit.payload || {};
@@ -520,6 +913,7 @@ class GSDKnowledgeSync {
         reusable: payload.reusable || false,
         projectId: payload.project_id,
         callerProjectId: options.projectId || this.projectName,
+        bm25: bm25Map.get(hit.id) || 0,
       });
       return { ...hit, compositeScore: composite };
     });
@@ -652,6 +1046,7 @@ class GSDKnowledgeSync {
         if (EXCLUDED_DIRS.has(entry.name)) continue;
         files.push(...await this.walkProjectDocs(join(dir, entry.name)));
       } else if (entry.isFile() && entry.name.endsWith('.md')) {
+        if (isExcludedFileName(entry.name)) continue;
         if (GSD_PROJECT_FILES.has(entry.name)) continue;
         files.push(join(dir, entry.name));
       }
@@ -668,7 +1063,8 @@ class GSDKnowledgeSync {
         continue;
       }
       if (!entry.isFile()) continue;
-      if (entry.name === 'package-lock.json') continue;
+      // Generated / minified / lockfile noise (min bundles, source maps, *.d.ts, *.generated.*, lockfiles)
+      if (isExcludedFileName(entry.name)) continue;
       // Include package.json for project dependency/context info
       if (entry.name === 'package.json') {
         files.push(fullPath);
@@ -1198,19 +1594,44 @@ class GSDKnowledgeSync {
   toProjectRelative(filePath) { return relative(PROJECT_ROOT, filePath).replace(/\\/g, '/'); }
   async loadSyncState() {
     try {
-      const content = await fs.readFile(STATE_FILE, 'utf8');
+      const content = await fs.readFile(this._syncStatePath(), 'utf8');
       return JSON.parse(content);
     } catch (_) {
       return { lastSync: null };
     }
   }
   async saveSyncState(state) {
-    const dir = dirname(STATE_FILE);
+    const dir = dirname(this._syncStatePath());
     await fs.mkdir(dir, { recursive: true });
     // Track which project last wrote this state file (shared across projects in same dir)
     state._lastProject = this.projectName;
     state._lastSyncAt = Date.now();
-    await fs.writeFile(STATE_FILE, JSON.stringify(state, null, 2));
+    await fs.writeFile(this._syncStatePath(), JSON.stringify(state, null, 2));
+  }
+
+  // Remove tool runtime artifacts on uninstall: sync-state (indexed_* ground truth)
+  // and the transient sync lock. If a LIVE sync is in flight, leave files intact and
+  // warn — deleting state while sync is writing could corrupt/recreate a stale state.
+  async cleanupSyncRuntime() {
+    const removed = [];
+    if (await this.isSyncLockHeld()) {
+      return { removed, warning: 'sync in flight (live lock held)' };
+    }
+    const statePath = this._syncStatePath();
+    const lockPath = this._syncLockPath();
+    if (existsSync(statePath)) {
+      try {
+        await fs.rm(statePath, { force: true });
+        removed.push(statePath);
+      } catch (_) {}
+    }
+    if (existsSync(lockPath)) {
+      try {
+        await fs.rm(lockPath, { force: true });
+        removed.push(lockPath);
+      } catch (_) {}
+    }
+    return { removed, warning: null };
   }
 }
 
@@ -1225,4 +1646,4 @@ function setupShutdownHandler() {
   process.on('SIGTERM', shutdown);
 }
 
-module.exports = { GSDKnowledgeSync, setupShutdownHandler };
+module.exports = { GSDKnowledgeSync, setupShutdownHandler, isExcludedFileName, turboCompressionRatio };

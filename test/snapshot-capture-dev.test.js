@@ -19,7 +19,7 @@
 const nodeTest = require('node:test');
 const assert = require('node:assert');
 
-const capture = require('./snapshot-capture.js');
+const capture = require('../dev/snapshot-capture.js');
 const { captureCollection, computeFingerprint, evaluateGuardrail, copyPointsToDisposable, formatFingerprintLine } = capture;
 
 // Small helper: assert a call throws AND the message matches a regex. assert.throws

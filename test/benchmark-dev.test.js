@@ -23,7 +23,7 @@ const nodeTest = require('node:test');
 const assert = require('node:assert');
 const eq = assert.strictEqual; // node:assert has no .eq — bind the strict-equality name once
 
-const bench = require('./quantization-benchmark.js');
+const bench = require('../dev/quantization-benchmark.js');
 const {
   runBenchmarkSettings,
   buildMergedVectorsConfig,
@@ -81,7 +81,7 @@ function assertCloseApprox(actual, expected, tolerance, label) {
 // module never depends on a hardcoded vector name or dimension.
 // ---------------------------------------------------------------------------
 const TOY_BASE_CONFIG = { toyvec: { size: 3, distance: 'Cosine' } }; // live server's own config (clean)
-const TOY_BASE_CONFIG_QUANTIZED = { toyvec: { size: 3, distance: 'Cosine', quantization_config: { turbo: { bits: 'bits2' } }, on_disk: true } }; // live gsd_memory already reports a quantized config
+const TOY_BASE_CONFIG_QUANTIZED = { toyvec: { size: 3, distance: 'Cosine', quantization_config: { turbo: { bits: 'bits8' } }, on_disk: true } }; // live gsd_memory already reports a quantized config
 
 function makeToyPoint(id, x, y) {
   return { id, payload: { seq: id }, vector: { toyvec: [x, y, 0] } };
@@ -139,7 +139,7 @@ nodeTest.test('all nine contract functions are functions; constants present', ()
   }
   eq(typeof runBenchmarkSettings, 'function');
   eq(typeof probeAcceptedPlacement, 'function');
-  assert.deepStrictEqual(SETTINGS, ['none', 'bits4', 'bits2', 'bits1_5', 'bits1']);
+  assert.deepStrictEqual(SETTINGS, ['none', 'bits8', 'bits4']);
   eq(BENCH_MAX_PROBES, 50);
 });
 
@@ -249,10 +249,10 @@ nodeTest.test('negative tests: probe-count mismatch, non-array rows, and k<=0 th
 // ---------------------------------------------------------------------------
 nodeTest.describe('buildMergedVectorsConfig: merge lands in the live named vector config');
 nodeTest.test('named vector keeps size/distance verbatim; turbo merged inside', () => {
-  const merged = buildMergedVectorsConfig(TOY_BASE_CONFIG, 'bits1_5');
+  const merged = buildMergedVectorsConfig(TOY_BASE_CONFIG, 'bits8');
   assert.deepStrictEqual(
     merged,
-    { toyvec: { size: 3, distance: 'Cosine', quantization: { turbo: { bits: 'bits1_5' } } } }
+    { toyvec: { size: 3, distance: 'Cosine', quantization: { turbo: { bits: 'bits8' } } } }
   );
 });
 nodeTest.test('quantization is NOT a top-level sibling of vectors in the merged config', () => {
@@ -262,10 +262,10 @@ nodeTest.test('quantization is NOT a top-level sibling of vectors in the merged 
   assert.ok(merged.toyvec.quantization.turbo.bits === 'bits4');
 });
 nodeTest.test('live-quantized base has its own quantization STRIPPED, then the requested setting merged', () => {
-  const merged = buildMergedVectorsConfig(TOY_BASE_CONFIG_QUANTIZED, 'bits1');
-  // on_disk survives verbatim; quantization_config gone; exactly one quantization key with bits1.
+  const merged = buildMergedVectorsConfig(TOY_BASE_CONFIG_QUANTIZED, 'bits8');
+  // on_disk survives verbatim; quantization_config gone; exactly one quantization key with bits8.
   eq(merged.toyvec.quantization_config, undefined);
-  assert.deepStrictEqual(merged.toyvec.quantization, { turbo: { bits: 'bits1' } });
+  assert.deepStrictEqual(merged.toyvec.quantization, { turbo: { bits: 'bits8' } });
   eq(merged.toyvec.on_disk, true);
   eq(merged.toyvec.size, 3);
 });
@@ -275,10 +275,10 @@ nodeTest.test("'none' strips any base quantization and adds nothing (exact refer
   eq(merged.toyvec.quantization_config, undefined);
 });
 nodeTest.test('negative tests: unknown setting, null base, empty-after-strip, and junk named config throw', () => {
-  expectThrowMessage(() => buildMergedVectorsConfig(TOY_BASE_CONFIG, 'bits8'), /unknown setting/);
+  expectThrowMessage(() => buildMergedVectorsConfig(TOY_BASE_CONFIG, 'bits9'), /unknown setting/);
   expectThrowMessage(() => buildMergedVectorsConfig(null, 'bits4'), /baseVectorsConfig required/);
   expectThrowMessage(() => buildMergedVectorsConfig({}, 'bits4'), /no named vectors/);
-  expectThrowMessage(() => buildMergedVectorsConfig({ v: { quantization: { turbo: { bits: 'bits2' } } } }, 'bits4'), /empty after stripping/);
+  expectThrowMessage(() => buildMergedVectorsConfig({ v: { quantization: { turbo: { bits: 'bits8' } } } }, 'bits4'), /empty after stripping/);
   expectThrowMessage(() => buildMergedVectorsConfig({ v: 'not-an-object' }, 'bits4'), /no usable config object/);
 });
 
@@ -330,12 +330,12 @@ nodeTest.test('reject-all throws with every attempt label IN TRIED ORDER', async
   const mock = makeMockClient({ rejectCreate: true, rejectMessage: 'Bad Request: nope' });
   let err;
   try {
-    await probeAcceptedPlacement(mock, 'copy_name', TOY_BASE_CONFIG, 'bits2');
+    await probeAcceptedPlacement(mock, 'copy_name', TOY_BASE_CONFIG, 'bits8');
   } catch (e) {
     err = e;
   }
   assert.ok(err instanceof Error);
-  assert.match(err.message, /rejected every quantization placement for turbo bits=bits2/);
+  assert.match(err.message, /rejected every quantization placement for turbo bits=bits8/);
   const creates = callsOf(mock, 'createCollection');
   eq(creates.length, 4); // full ladder attempted
   for (const needle of ['vectors["toyvec"].quantization:', 'createCollection.quantization (top-level sibling):', 'vectors["toyvec"].quantization_config:', 'createCollection.quantization_config (top-level sibling):']) {
@@ -352,7 +352,7 @@ nodeTest.test('reject-all throws with every attempt label IN TRIED ORDER', async
 nodeTest.test('dead server aborts the ladder with the SERVER error (no retry-noise)', async () => {
   const mock = makeMockClient({ rejectCreate: true, rejectMessage: 'connect ECONNREFUSED 127.0.0.1:6333' });
   await expectThrowMessageAsync(
-    async () => await probeAcceptedPlacement(mock, 'copy_name', TOY_BASE_CONFIG, 'bits1'),
+    async () => await probeAcceptedPlacement(mock, 'copy_name', TOY_BASE_CONFIG, 'bits8'),
     /BENCHMARK SERVER ERROR: Qdrant unreachable/
   );
   eq(callsOf(mock, 'createCollection').length, 1, 'first connection failure aborts immediately');
@@ -373,16 +373,16 @@ nodeTest.test('negative test: unknown setting throws before touching the client'
 nodeTest.describe('formatBenchRow: exact v2 row shape');
 nodeTest.test('emits the full contract line for a complete row spec', () => {
   const line = formatBenchRow({
-    setting: 'bits2',
+    setting: 'bits8',
     recall: 0.6,
     deltaRecall: -0.4,
-    storage: 'theoretical 9 bytes (12 points x 2 dims x 2 bits/8)',
+    storage: 'theoretical 24 bytes (12 points x 2 dims x 8 bits/8)',
     pointsCount: 12,
     probes: 3,
   });
   eq(
     line,
-    'BENCH bits2 | recall-ann-vs-exact 0.6000 | delta-recall-vs-none -0.40 | storage theoretical 9 bytes (12 points x 2 dims x 2 bits/8) | points 12 | probes 3'
+    'BENCH bits8 | recall-ann-vs-exact 0.6000 | delta-recall-vs-none -0.40 | storage theoretical 24 bytes (12 points x 2 dims x 8 bits/8) | points 12 | probes 3'
   );
 });
 nodeTest.test('reference row prints a signed zero delta (0.00) — reported, not special-cased away', () => {
@@ -391,7 +391,7 @@ nodeTest.test('reference row prints a signed zero delta (0.00) — reported, not
   assert.ok(line.includes('| points 2 | probes 2'));
 });
 nodeTest.test('the v2 line carries NO golden/model vocabulary (v1 fields deleted outright)', () => {
-  const line = formatBenchRow({ setting: 'bits1_5', recall: 0, deltaRecall: 0, storage: 'theoretical 0 bytes (0 points x 3 dims x 1.5 bits/8)', pointsCount: 0, probes: 0 });
+  const line = formatBenchRow({ setting: 'bits4', recall: 0, deltaRecall: 0, storage: 'theoretical 0 bytes (0 points x 3 dims x 4 bits/8)', pointsCount: 0, probes: 0 });
   for (const forbidden of ['golden', 'model', 'xenova', 'corpus', 'prec@']) {
     assert.ok(line.toLowerCase().indexOf(forbidden) === -1, `forbidden v1 field vocabulary: ${forbidden}`);
   }
@@ -413,9 +413,9 @@ nodeTest.test('complete set returns the rows untouched', () => {
   eq(assertRowsCoverSettings(rows, SETTINGS), rows);
 });
 nodeTest.test('missing-settings row set throws (names ONLY the missing settings)', () => {
-  const partial = [{ setting: 'none' }, { setting: 'bits4' }, { setting: 'bits2' }, { setting: 'bits1' }];
-  expectThrowMessage(() => assertRowsCoverSettings(partial, SETTINGS), /missing report rows for settings: bits1_5/);
-  expectThrowMessage(() => assertRowsCoverSettings([], SETTINGS), /missing report rows for settings: none, bits4, bits2, bits1_5, bits1/);
+  const partial = [{ setting: 'none' }, { setting: 'bits4' }];
+  expectThrowMessage(() => assertRowsCoverSettings(partial, SETTINGS), /missing report rows for settings: bits8/);
+  expectThrowMessage(() => assertRowsCoverSettings([], SETTINGS), /missing report rows for settings: none, bits8, bits4/);
 });
 
 // ---------------------------------------------------------------------------
@@ -435,11 +435,11 @@ nodeTest.test('negative test: an unrecognizable getCollections shape throws (nev
 });
 
 // ---------------------------------------------------------------------------
-// End-to-end on the MockClient: the five-setting loop with the copy discipline
+// End-to-end on the MockClient: the three-setting loop with the copy discipline
 // (envelope, <=64 batches, finally-delete per copy even on failure), row
 // completeness, and delta semantics for the reference row.
 // ---------------------------------------------------------------------------
-nodeTest.describe('runBenchmarkSettings: five rows, copy discipline, delta semantics');
+nodeTest.describe('runBenchmarkSettings: three rows, copy discipline, delta semantics');
 
 function buildToySnapshot(n) {
   const points = [];
@@ -450,7 +450,7 @@ function buildToySnapshot(n) {
   return points;
 }
 
-nodeTest.test('five rows on a 12-point synthetic snapshot, probes capped at maxProbes', async () => {
+nodeTest.test('three rows on a 12-point synthetic snapshot, probes capped at maxProbes', async () => {
   const snapshot = buildToySnapshot(12);
   const mock = makeMockClient({
     // The mock serves ANY collection: rows are arbitrary but deterministic (probe 0 always hits self).
@@ -462,7 +462,7 @@ nodeTest.test('five rows on a 12-point synthetic snapshot, probes capped at maxP
   });
   const rows = await runBenchmarkSettings(mock, snapshot, TOY_BASE_CONFIG, { maxProbes: 4, k: 2 });
 
-  eq(rows.length, 5);
+  eq(rows.length, 3);
   assert.deepStrictEqual(rows.map((r) => r.setting), SETTINGS);
   for (const row of rows) {
     eq(row.collection, `gsd_test_bench_${row.setting}`, 'disposable names follow the gsd_test_bench_ prefix');
@@ -475,18 +475,18 @@ nodeTest.test('five rows on a 12-point synthetic snapshot, probes capped at maxP
   eq(reference.length, 1);
   eq(reference[0].deltaRecall, 0, 'reference row delta is exactly 0.00 (reported)');
 
-  // Copy discipline at the client seam: 5 creates, envelope upserts, 5 deletes, no residue calls missed.
+  // Copy discipline at the client seam: 3 creates, envelope upserts, 3 deletes, no residue calls missed.
   const creates = callsOf(mock, 'createCollection');
-  eq(creates.length, 5);
+  eq(creates.length, 3);
   assert.deepStrictEqual(creates.map((c) => c.name), rows.map((r) => r.collection));
   const upserts = callsOf(mock, 'upsert');
   for (const u of upserts) {
     assert.ok(Array.isArray(u.body.points), 'MEM012: the {points:[...]} envelope is REQUIRED (a bare array would record as body.points undefined)');
     assert.ok(u.body.points.length <= 64, 'batch size <= 64');
   }
-  eq(upserts.length, 5, '12 points fit one batch per copy');
+  eq(upserts.length, 3, '12 points fit one batch per copy');
   const deletes = callsOf(mock, 'deleteCollection');
-  eq(deletes.length, 5, 'every created copy deleted exactly once (finally discipline)');
+  eq(deletes.length, 3, 'every created copy deleted exactly once (finally discipline)');
   assert.deepStrictEqual(deletes.map((d) => d.name), rows.map((r) => r.collection));
 });
 
@@ -550,14 +550,14 @@ nodeTest.test('negative tests: empty snapshot, empty settings, and unknown prefi
 // ---------------------------------------------------------------------------
 nodeTest.describe('interface contract: sibling exports this module depends on');
 nodeTest.test('mcp-config-resolver.js exposes the resolver API this module calls', () => {
-  const resolver = require('./mcp-config-resolver.js');
+  const resolver = require('../dev/mcp-config-resolver.js');
   for (const name of ['resolveProjectConfig', 'probeActualQuantization', 'formatQuantState']) {
     eq(typeof resolver[name], 'function', `resolver export: ${name}`);
   }
   eq(resolver.MCP_SERVER_KEY, 'gsd-qdrant');
 });
 nodeTest.test('snapshot-capture.js exposes the snapshot engine this module calls', () => {
-  const capture = require('./snapshot-capture.js');
+  const capture = require('../dev/snapshot-capture.js');
   for (const name of ['captureCollection', 'computeFingerprint', 'evaluateGuardrail', 'formatFingerprintLine']) {
     eq(typeof capture[name], 'function', `snapshot export: ${name}`);
   }

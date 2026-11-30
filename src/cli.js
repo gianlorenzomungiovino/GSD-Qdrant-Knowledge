@@ -5,7 +5,8 @@
  *
  * Architecture:
  * - Installed globally or locally via npm (bin entries)
- * - Project setup creates ONLY config files (.mcp.json, hooks, .gsd/KNOWLEDGE.md)
+ * - Project setup creates ONLY config files (.mcp.json, root AGENTS.md) — no git
+ *   hooks anymore: auto-sync is lazy, triggered by retrieval (syncIfStale)
  * - NO JavaScript files are copied into the project
  */
 
@@ -13,11 +14,40 @@ const { spawnSync } = require('child_process');
 const readline = require('readline');
 const fs = require('fs');
 const { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, unlinkSync } = fs;
-const { join, dirname, basename } = require('path');
+const { join, dirname, basename, resolve } = require('path');
 
 const PROJECT_ROOT = process.cwd();
 const DEFAULT_QDRANT_URL = 'http://localhost:6333';
 const OLD_TOOL_DIR_NAME = 'gsd-qdrant-knowledge';
+
+// Single canonical CLI name for every banner (help header + all command titles).
+// Banner format: '<emoji> GSD-Qdrant-Knowledge — <Label>'. Emojis stay as visual
+// cues; the name token must never drift (uniqueness across all CLI outputs).
+// The lowercase form remains only as the npm bin name in usage lines.
+const CLI_NAME = 'GSD-Qdrant-Knowledge';
+const banner = (emoji, label) => `${emoji} ${CLI_NAME} — ${label}`;
+
+// ─── ANSI styling shared with the table renderer ─────────────────────
+const { colorize, ANSI } = require(findFileInCliRoot('re-ranking.js') || 'src/re-ranking.js');
+const title = (msg) => colorize(msg, ANSI.bold + ANSI.cyan);
+const ok = (msg) => colorize(msg, ANSI.bold + ANSI.green);
+const fail = (msg) => colorize(msg, ANSI.bold + ANSI.red);
+const dim = (msg) => colorize(msg, ANSI.dim);
+const label = (msg) => colorize(msg, ANSI.bold);
+
+// Live indexing progress bar on stderr — only when stderr is a terminal.
+// Piped/non-TTY (tests) returns undefined, so sync stays clean and integration
+// tests that grep stdout for "Sync complete" are unaffected.
+function progressRenderer() {
+  if (!process.stderr.isTTY) return undefined;
+  const barLen = 20;
+  return (done, total) => {
+    const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+    const filled = Math.round((done / (total || 1)) * barLen);
+    const bar = colorize('█'.repeat(filled), ANSI.green) + dim('█'.repeat(Math.max(barLen - filled, 0)));
+    process.stderr.write(`\r  ${bar} ${Math.floor(done)}/${total} ${colorize(`${pct}%`, ANSI.bold)}   `);
+  };
+}
 
 // ─── Argument parsing ────────────────────────────────────────────────
 
@@ -50,11 +80,21 @@ function parseCliConfigFlags(cliArgs) {
     QDRANT_URL: cliArgs['qdrant-url'] || process.env.QDRANT_URL || DEFAULT_QDRANT_URL,
     COLLECTION_NAME: cliArgs['collection'] || process.env.COLLECTION_NAME || 'gsd_memory',
     QDRANT_QUANTIZATION: cliArgs['quantization'] !== undefined ? cliArgs['quantization'] : (process.env.QDRANT_QUANTIZATION || 'turbo'),
-    QDRANT_TURBO_BITS: cliArgs['turbo-bits'] || process.env.QDRANT_TURBO_BITS || 'bits4',
+    QDRANT_TURBO_BITS: cliArgs['turbo-bits'] || process.env.QDRANT_TURBO_BITS || 'bits8',
     QDRANT_CHUNK_MAX: cliArgs['chunk-max'] || process.env.QDRANT_CHUNK_MAX || '1500',
     QDRANT_CHUNK_OVERLAP: cliArgs['chunk-overlap'] || process.env.QDRANT_CHUNK_OVERLAP || '0', // guard lines at forced edges only (R004)
     GSD_QDRANT_VERBOSE: cliArgs['verbose'] ? '1' : (process.env.GSD_QDRANT_VERBOSE || ''),
   };
+}
+
+/**
+ * Resolve the project directory a mutating lifecycle command acts on:
+ * --project <path> (setup/uninstall/migrate) → absolute path; default cwd.
+ * The template's sync already resolves --project from process.argv, so this
+ * mirrors the same contract for config-file writes and artifact removal.
+ */
+function resolveTargetRoot(args) {
+  return typeof args['project'] === 'string' ? resolve(args['project']) : PROJECT_ROOT;
 }
 
 // ─── MCP Server path resolution (for .mcp.json generation) ───────────
@@ -221,14 +261,20 @@ async function resolveCollectionQuantization(collectionName, qdrantUrl) {
  * Uses async/await identical to runSync() for consistent behavior.
  */
 async function setupProject() {
-  console.log('🚀 GSD + Qdrant — Project Setup\n');
+  console.log(title(banner('🚀', 'Project Setup')) + '\n');
 
   const { positional, args } = parseArgs(process.argv);
   const config = parseCliConfigFlags(args);
   const mcpCommand = getMcpServerCommand();
 
+  // --project <path>: the TARGET project directory — .mcp.json, AGENTS.md and
+  // the MCP registration are written there (not cwd), and the initial sync
+  // indexes the same path (template resolveProjectRoot reads process.argv).
+  const targetRoot = resolveTargetRoot(args);
+  if (typeof args['project'] === 'string') mkdirSync(targetRoot, { recursive: true });
+
   // 1. Check for old installation artifacts
-  const oldToolDir = join(PROJECT_ROOT, OLD_TOOL_DIR_NAME);
+  const oldToolDir = join(targetRoot, OLD_TOOL_DIR_NAME);
   if (existsSync(oldToolDir)) {
     console.warn(`⚠️  Found old ${OLD_TOOL_DIR_NAME}/ directory.`);
     console.warn('   This is no longer used. Run `gsd-qdrant-knowledge migrate` to clean it up.');
@@ -236,7 +282,7 @@ async function setupProject() {
   }
 
   // 2. Check if .mcp.json already configured
-  const mcpJsonPath = join(PROJECT_ROOT, '.mcp.json');
+  const mcpJsonPath = join(targetRoot, '.mcp.json');
   const existingMcp = readJsonFile(mcpJsonPath, { mcpServers: {} });
   const mcpServers = existingMcp.mcpServers && typeof existingMcp.mcpServers === 'object'
     ? existingMcp.mcpServers
@@ -250,7 +296,7 @@ async function setupProject() {
     const forceFlag = args['force'];
 
     if (!collectionFlag && !forceFlag) {
-      console.log('❌ Project already configured with GSD-Qdrant.');
+      console.log(fail('❌ Project already configured with GSD-Qdrant.'));
       console.log('   To change collection, run: gsd-qdrant-knowledge setup --collection <nome>');
       console.log('   To force re-setup, run: gsd-qdrant-knowledge setup --force');
       process.exit(0);
@@ -278,14 +324,14 @@ async function setupProject() {
         // Collection doesn't exist — use CLI/default values
         env.QDRANT_QUANTIZATION = config.QDRANT_QUANTIZATION || 'turbo';
         if (config.QDRANT_QUANTIZATION !== 'none') {
-          env.QDRANT_TURBO_BITS = config.QDRANT_TURBO_BITS || 'bits4';
+          env.QDRANT_TURBO_BITS = config.QDRANT_TURBO_BITS || 'bits8';
         }
         console.log(`📝 Collection '${collectionFlag}' not found. Using CLI defaults.`);
       }
 
       const desiredServerConfig = {
         command: mcpCommand.command,
-        args: [...(mcpCommand.args || []), '--project', PROJECT_ROOT],
+        args: [...(mcpCommand.args || []), '--project', targetRoot],
         env,
       };
 
@@ -319,14 +365,14 @@ async function setupProject() {
     // Collection doesn't exist — use CLI/default values
     env.QDRANT_QUANTIZATION = config.QDRANT_QUANTIZATION || 'turbo';
     if (config.QDRANT_QUANTIZATION !== 'none') {
-      env.QDRANT_TURBO_BITS = config.QDRANT_TURBO_BITS || 'bits4';
+      env.QDRANT_TURBO_BITS = config.QDRANT_TURBO_BITS || 'bits8';
     }
     console.log(`📝 Collection '${config.COLLECTION_NAME}' not found. Using CLI defaults.`);
   }
 
   const desiredServerConfig = {
     command: mcpCommand.command,
-    args: [...(mcpCommand.args || []), '--project', PROJECT_ROOT],
+    args: [...(mcpCommand.args || []), '--project', targetRoot],
     env,
   };
 
@@ -335,75 +381,43 @@ async function setupProject() {
   writeJsonFile(mcpJsonPath, existingMcp);
   console.log('📝 Created/Updated: .mcp.json');
 
-  // 3. Install post-commit hook
-  installPostCommitHook();
-
-  // 4. Create .gsd/KNOWLEDGE.md if not exists
-  const knowledgePath = join(PROJECT_ROOT, '.gsd', 'KNOWLEDGE.md');
-  if (!existsSync(knowledgePath)) {
-    mkdirSync(dirname(knowledgePath), { recursive: true });
+  // 3. Ensure Qdrant instructions in root AGENTS.md (version-aware, marker-delimited).
+  // AGENTS.md is the cross-agent standard (pi, Codex, Cursor, Gemini, Copilot,
+  // Windsurf) and is NOT regenerated by gsd-pi — unlike .gsd/KNOWLEDGE.md, which
+  // gsd-pi owns from the memories DB and folds external blocks into.
+  // Single source of truth: knowledge-instructions.js (HTML markers + version + example table).
+  // Older installs wrote the block into .gsd/KNOWLEDGE.md; ensureKnowledgeInstructions
+  // migrates it out (removes the legacy marked/unmarked block from that file).
+  const instructionsPath = join(targetRoot, 'AGENTS.md');
+  const instructionsScript = findFileInCliRoot('knowledge-instructions.js');
+  if (existsSync(instructionsScript)) {
+    // Creates the file if absent, or updates/replaces the marked block if present,
+    // and migrates any legacy block out of .gsd/KNOWLEDGE.md.
+    try {
+      const { ensureKnowledgeInstructions } = require(instructionsScript);
+      ensureKnowledgeInstructions({ cwd: targetRoot });
+    } catch (err) {
+      console.warn('⚠️  Knowledge instructions update failed:', err.message);
+    }
+  } else if (!existsSync(instructionsPath)) {
+    // Defensive fallback (package should always ship knowledge-instructions.js).
+    mkdirSync(dirname(instructionsPath), { recursive: true });
     const pkgPath = findFileInCliRoot('package.json');
     const pkg = pkgPath ? JSON.parse(readFileSync(pkgPath, 'utf8')) : { version: '2.3.2' };
-
-    const knowledgeContent = `# Project Knowledge
-
-Append-only register of project-specific rules, patterns, and lessons learned.
-Agents read this before every unit. Add entries when you discover something worth remembering.
-## Cross-Project Knowledge Retrieval (Qdrant)
-
-GSD-Qdrant is installed. Use \`auto_retrieve\` (via \`gsd-qdrant\` MCP server) to query cross-project knowledge.
-
-### When to use
-
-**Use \`auto_retrieve\` for:**
-- Library/framework/component questions, API usage, design patterns
-- When local search returns nothing or the topic might exist in other GSD projects
-
-### How to call
-
-\`\`\`
-auto_retrieve(task: "your task description", limit: 3)
-\`\`\`
-
-Content is included by default; set \`includeContent: false\` to receive summaries only (cheaper, less useful).
-
-### Query tips
-
-Before calling, distill your question into **2-4 keywords** (concrete nouns/verbs, no filler).
-
-1. **Keep exact identifiers** — function/class/library names, file paths as-is
-2. **Strip conversational framing** — remove questions, polite words, fillers
-3. **Include all topics** — list distinct concepts, drop connecting words
-4. **Any language works** — bge-m3 is multilingual; keep terms in their original language
-
-### Notes
-
-- Results ranked by semantic relevance + cross-project boost
-- MCP server configured in \`.mcp.json\` as \`gsd-qdrant\`
-`;
-    writeFileSync(knowledgePath, knowledgeContent, 'utf8');
-    console.log('📝 Created: .gsd/KNOWLEDGE.md');
-  } else {
-    // Ensure the Qdrant section is present (version-aware update)
-    const instructionsScript = findFileInCliRoot('knowledge-instructions.js');
-    if (existsSync(instructionsScript)) {
-      try {
-        const { ensureKnowledgeInstructions } = require(instructionsScript);
-        ensureKnowledgeInstructions({ cwd: PROJECT_ROOT });
-      } catch (err) {
-        console.warn('⚠️  Knowledge instructions update failed:', err.message);
-      }
-    }
+    const markedBlock = [
+      '<!-- gsd-qdrant-knowledge:start -->',
+      '# GSD-QDRANT-TEMPLATE-VERSION: ' + pkg.version,
+      'GSD-Qdrant is installed. Use `auto_retrieve` (via `gsd-qdrant` MCP server) to query cross-project knowledge.',
+      '<!-- gsd-qdrant-knowledge:end -->',
+    ].join('\n') + '\n';
+    writeFileSync(instructionsPath, markedBlock, 'utf8');
+    console.log('📝 Created: AGENTS.md');
   }
 
-  // 5. Check dependencies
-  if (!existsSync(join(PROJECT_ROOT, 'package.json'))) {
-    console.error('❌ No package.json found. Are you in a Node.js project?');
-    process.exit(1);
+  console.log(`📁 Project: ${basename(targetRoot)}`);
+  if (!existsSync(join(targetRoot, 'package.json'))) {
+    console.log('ℹ️  No package.json — indexing documentation + source files by language; Node metadata is optional.');
   }
-
-  console.log(`📁 Project: ${basename(PROJECT_ROOT)}`);
-
   // Run initial sync — identical flow to runSync()
   console.log('\n🔄 Running initial sync...');
   try {
@@ -415,12 +429,9 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
     const { GSDKnowledgeSync, setupShutdownHandler } = require(templatePath);
     const { args } = parseArgs(process.argv);
     const config = parseCliConfigFlags(args);
+    // Template resolves --project itself from process.argv (resolveProjectRoot),
+    // so the initial sync indexes targetRoot and owns its sync-state there.
     const sync = new GSDKnowledgeSync(config);
-    // Override project root if --project was passed
-    if (process.argv.includes('--project')) {
-      const projIdx = process.argv.indexOf('--project');
-      sync.projectName = basename(process.argv[projIdx + 1]);
-    }
 
     // Check quantization mismatch before init (setup only)
     try {
@@ -436,9 +447,10 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
 
     await sync.init();
     setupShutdownHandler();
-    const summary = await sync.syncToGsdMemory();
-    console.log(`✅ Initial sync complete! Indexed: ${summary.total}`);
-    console.log('\n✅ Setup complete. Use `gsd-qdrant-knowledge context <query>` to search.');
+    const summary = await sync.syncToGsdMemory({ onProgress: progressRenderer() });
+    if (process.stderr.isTTY) process.stderr.write('\n');
+    console.log(ok(`✅ Initial sync complete! Indexed: ${summary.total}`));
+    console.log('\n' + ok('✅ Setup complete') + dim('. Use `gsd-qdrant-knowledge context <query>` to search.'));
   } catch (syncErr) {
     console.error('\n❌ Initial sync failed.');
     console.error('   Error:', syncErr.message);
@@ -450,9 +462,10 @@ Before calling, distill your question into **2-4 keywords** (concrete nouns/verb
 // ─── Migrate command (cleanup old installation) ──────────────────────
 
 function migrateProject() {
-  console.log('🔄 GSD + Qdrant — Migration\n');
+  console.log(title(banner('🔄', 'Migration')) + '\n');
 
-  const oldToolDir = join(PROJECT_ROOT, OLD_TOOL_DIR_NAME);
+  const targetRoot = resolveTargetRoot(parseArgs(process.argv));
+  const oldToolDir = join(targetRoot, OLD_TOOL_DIR_NAME);
   if (!existsSync(oldToolDir)) {
     console.log('ℹ️  No old installation found. Nothing to migrate.');
     return;
@@ -463,14 +476,14 @@ function migrateProject() {
   console.log(`✅ Removed: ${OLD_TOOL_DIR_NAME}/`);
 
   // Clean up .gitignore entry
-  removeFromGitignore(PROJECT_ROOT, `${OLD_TOOL_DIR_NAME}/`);
+  removeFromGitignore(targetRoot, `${OLD_TOOL_DIR_NAME}/`);
 
   // Clean up old MCP config if it exists in the old directory
   const oldMcpPath = join(oldToolDir, 'mcp.json'); // already deleted, but just in case
   // Clean up old root .mcp.json registration (will be recreated by setup)
-  removeRootMcpRegistration();
+  removeRootMcpRegistration(targetRoot);
 
-  console.log('\n✅ Migration complete. Run `gsd-qdrant-knowledge setup` to configure the new architecture.');
+  console.log('\n' + ok('✅ Migration complete') + dim('. Run `gsd-qdrant-knowledge setup` to configure the new architecture.'));
 }
 
 // ─── Uninstall command ───────────────────────────────────────────────
@@ -479,6 +492,7 @@ async function uninstallProjectArtifacts() {
   // Step 1: Clean up Qdrant collection
   const { args } = parseArgs(process.argv);
   const collectionName = resolveCollectionName(args);
+  const targetRoot = resolveTargetRoot(args);
 
   if (!collectionName) {
     console.log('❌ COLLECTION_NAME not found in .mcp.json. Run setup first.');
@@ -502,11 +516,14 @@ async function uninstallProjectArtifacts() {
   }
 
   // Step 2: Remove local artifacts
-  removeRootMcpRegistration();
+  removeRootMcpRegistration(targetRoot);
 
-  const hooksDir = join(PROJECT_ROOT, '.git', 'hooks');
+  const hooksDir = join(targetRoot, '.git', 'hooks');
   if (existsSync(hooksDir)) {
-    for (const hook of ['post-commit.sh', 'post-commit.bat', 'post-commit.ps1']) {
+    // Legacy git-hook cleanup: the post-commit hook is retired in favour of lazy
+    // delta-sync on retrieval; uninstall removes leftover hooks (including the bare
+    // no-extension file, which is the one git actually executes) if they were ours.
+    for (const hook of ['post-commit', 'post-commit.sh', 'post-commit.bat', 'post-commit.ps1']) {
       const hookPath = join(hooksDir, hook);
       if (existsSync(hookPath)) {
         try {
@@ -521,8 +538,8 @@ async function uninstallProjectArtifacts() {
   }
 
   // Remove old directory if it still exists
-  if (existsSync(join(PROJECT_ROOT, OLD_TOOL_DIR_NAME))) {
-    rmSync(join(PROJECT_ROOT, OLD_TOOL_DIR_NAME), { recursive: true, force: true });
+  if (existsSync(join(targetRoot, OLD_TOOL_DIR_NAME))) {
+    rmSync(join(targetRoot, OLD_TOOL_DIR_NAME), { recursive: true, force: true });
     console.log(`🧹 Removed: ${OLD_TOOL_DIR_NAME}/`);
   }
 
@@ -531,9 +548,29 @@ async function uninstallProjectArtifacts() {
   if (existsSync(instructionsScript)) {
     try {
       const { removeKnowledgeInstructions } = require(instructionsScript);
-      removeKnowledgeInstructions({ cwd: PROJECT_ROOT });
+      removeKnowledgeInstructions({ cwd: targetRoot });
     } catch (err) {
       console.warn('⚠️  Knowledge instructions cleanup failed:', err.message);
+    }
+  }
+
+  // Remove tool runtime artifacts: .gsd/.qdrant-sync-state.json and the transient
+  // .gsd/.qdrant-sync.lock. The sync-state is tool-owned ground truth (indexed_*
+  // paths), so leaving it stale after uninstall makes no sense; the collection
+  // points are already gone above, and setup will rebuild a fresh state on reinstall.
+  const runtimeTemplatePath = findFileInCliRoot('gsd-qdrant-template.js');
+  if (runtimeTemplatePath) {
+    try {
+      const { GSDKnowledgeSync } = require(runtimeTemplatePath);
+      const runtimeSync = new GSDKnowledgeSync({ COLLECTION_NAME: collectionName });
+      const runtime = await runtimeSync.cleanupSyncRuntime();
+      if (runtime.warning) {
+        console.warn(`⚠️  Sync runtime state kept (${runtime.warning}) — finish the sync, then uninstall again.`);
+      } else if (runtime.removed.length) {
+        console.log(`🧹 Removed sync runtime: ${runtime.removed.map((p) => basename(p)).join(', ')}`);
+      }
+    } catch (err) {
+      console.warn('⚠️  Sync runtime cleanup failed:', err.message);
     }
   }
 
@@ -566,7 +603,7 @@ async function removeFromGitignore(projectRoot, entry) {
 // ─── Status command ────────────────────────────────────────────────
 
 async function showStatus() {
-  console.log('🔍 GSD-Qdrant — Status\n');
+  console.log(title(banner('🔍', 'Status')) + '\n');
 
   const { args } = parseArgs(process.argv);
   const collectionName = resolveCollectionName(args);
@@ -574,11 +611,11 @@ async function showStatus() {
 
   const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
   if (!templatePath) {
-    console.log('❌ Template not found');
+    console.log(fail('❌ Template not found'));
     return;
   }
 
-  const { GSDKnowledgeSync } = require(templatePath);
+  const { GSDKnowledgeSync, turboCompressionRatio } = require(templatePath);
   const sync = new GSDKnowledgeSync({ QDRANT_URL: qdrantUrl });
 
   // ── Collection status (project-specific) ──
@@ -587,45 +624,50 @@ async function showStatus() {
       const count = await sync.client.count(collectionName);
       const info = await sync.client.getCollection(collectionName);
 
-      console.log('Collection:');
-      console.log(`  Name       : ${collectionName}`);
-      console.log(`  Points     : ${count.count || count.total || 0}`);
+      console.log(title('Collection:') + '\n');
+      console.log(`  ${label('Name')}       : ${colorize(collectionName, ANSI.cyan)}`);
+      console.log(`  ${label('Points')}     : ${colorize(String(count.count || count.total || 0), ANSI.bold)}`);
 
       // Named vectors config
       const vectorsConfig = info?.config?.params?.vectors;
       if (vectorsConfig && typeof vectorsConfig === 'object') {
         const vecConfig = vectorsConfig[Object.keys(vectorsConfig)[0]];
         if (vecConfig) {
-          console.log(`  Vectors    : ${vecConfig.size || 'N/A'}`);
-          console.log(`  Distance   : ${(vecConfig.distance || 'N/A').toUpperCase()}`);
+          console.log(`  ${label('Vectors')}    : ${vecConfig.size || 'N/A'}`);
+          console.log(`  ${label('Distance')}   : ${colorize((vecConfig.distance || 'N/A').toUpperCase(), ANSI.cyan)}`);
         }
       }
 
-      console.log(`  Shards     : ${info?.shards_count || info?.number_of_shards || 1}`);
+      console.log(`  ${label('Shards')}     : ${info?.shards_count || info?.number_of_shards || 1}`);
 
       // Quantization
       const quantConfig = info?.config?.quantization_config;
+      // Compression ratio computed from bits, not a fixed 2-entry map: fp32 is
+      // 32 bits/dim → ratio = 32/bitCount. Covers bits8 (4x), bits4 (8x) AND the
+      // legacy extreme bits (bits2 → 16x, bits1_5 → ~21.3x, bits1 → 32x) that a
+      // server still accepts on existing collections; flag them so status is
+      // honest instead of printing N/A.
       if (quantConfig?.turbo) {
-        const compMap = { bits4: '8x', bits2: '16x', bits1_5: '24x', bits1: '32x' };
-        const comp = compMap[quantConfig.turbo.bits] || 'N/A';
-        console.log(`  Quantization: Turbo (${quantConfig.turbo.bits}, ${comp})`);
+        const bits = String(quantConfig.turbo.bits || 'unknown');
+        const ratio = turboCompressionRatio(bits);
+        console.log(`  ${label('Quantization')}: ${colorize(`Turbo (${bits}${ratio ? ', ' + ratio : ''})`, ANSI.magenta)}`);
       } else if (quantConfig?.scalar) {
-        console.log(`  Quantization: Scalar (${quantConfig.scalar.type || 'unknown'})`);
+        console.log(`  ${label('Quantization')}: Scalar (${quantConfig.scalar.type || 'unknown'})`);
       } else {
-        console.log(`  Quantization: none`);
+        console.log(`  ${label('Quantization')}: ${dim('none')}`);
       }
 
       // Segments
       const segments = info?.segments || {};
       const segmentEntries = Object.entries(segments);
       if (segmentEntries.length > 0) {
-        console.log('\n  Segments:');
+        console.log('\n' + title('Segments:') + '\n');
         for (const [type, seg] of segmentEntries) {
-          console.log(`    ${type}: ${seg.vector_data?.points_count || 0} points`);
+          console.log(`    ${colorize(type, ANSI.cyan)}: ${seg.vector_data?.points_count || 0} points`);
         }
       }
     } catch (err) {
-      console.log(`❌ Collection not found or error: ${err.message}`);
+      console.log(fail(`❌ Collection not found or error: ${err.message}`));
     }
   } else {
     console.log('No project setup found. Run `gsd-qdrant-knowledge setup` to initialize.');
@@ -636,29 +678,29 @@ async function showStatus() {
     const allCollections = await sync.client.getCollections();
     const collections = allCollections?.collections || [];
 
-    console.log(`\nServer:`);
-    console.log(`  URL        : ${qdrantUrl}`);
+    console.log(title('\nServer:') + '\n');
+    console.log(`  ${label('URL')}        : ${colorize(qdrantUrl, ANSI.cyan)}`);
 
     if (collections.length > 0) {
-      console.log(`\n  Collections (${collections.length}):`);
+      console.log('\n  ' + title(`Collections (${collections.length})`) + ':\n');
       for (const col of collections) {
         const name = col.name || col;
         const count = await sync.client.count(name).catch(() => ({ count: 0 }));
-        console.log(`    ${name}: ${count.count || 0} points`);
+        console.log(`    ${colorize(name, ANSI.cyan)}: ${count.count || 0} points`);
       }
     } else {
-      console.log(`\n  Collections (0)`);
+      console.log('\n  ' + title('Collections (0)') + '\n');
     }
   } catch (err) {
-    console.log(`\n❌ Server connection failed: ${err.message}`);
+    console.log(fail(`\n❌ Server connection failed: ${err.message}`));
   }
 
   // ── MCP config ──
   const hasMcpServer = collectionName !== null;
   if (hasMcpServer) {
-    console.log(`\nMCP Server: configured`);
+    console.log('\n' + title('MCP Server:') + ' ' + ok('configured'));
   } else {
-    console.log(`\nMCP Server: not configured`);
+    console.log('\n' + title('MCP Server:') + ' ' + fail('not configured'));
   }
 }
 
@@ -718,8 +760,8 @@ async function deleteCollection(collectionName) {
 
 // ─── MCP registration helpers ────────────────────────────────────────
 
-function removeRootMcpRegistration() {
-  const rootMcpPath = join(PROJECT_ROOT, '.mcp.json');
+function removeRootMcpRegistration(root = PROJECT_ROOT) {
+  const rootMcpPath = join(root, '.mcp.json');
   if (!existsSync(rootMcpPath)) return;
   const current = readJsonFile(rootMcpPath, null);
   if (!current || !current.mcpServers || !current.mcpServers['gsd-qdrant']) return;
@@ -733,43 +775,10 @@ function removeRootMcpRegistration() {
   console.log('🧹 Updated: .mcp.json');
 }
 
-// ─── Post-commit hook installer ──────────────────────────────────────
-
-function installPostCommitHook() {
-  const hooksDir = join(PROJECT_ROOT, '.git', 'hooks');
-  if (!existsSync(hooksDir)) return;
-
-  const isWindows = process.platform === 'win32';
-  const hookName = isWindows ? 'post-commit.bat' : 'post-commit.sh';
-  const hookPath = join(hooksDir, hookName);
-
-  const templates = [
-    join(__dirname, 'hooks', hookName),
-    join(dirname(__dirname), 'src', 'hooks', hookName),
-  ];
-
-  let hookContent = null;
-  for (const t of templates) {
-    if (existsSync(t)) {
-      hookContent = readFileSync(t, 'utf8');
-      break;
-    }
-  }
-
-  if (!hookContent) return;
-
-  try {
-    const existing = readFileSync(hookPath, 'utf8');
-    if (existing === hookContent) return;
-  } catch (_) {}
-
-  writeFileSync(hookPath, hookContent, { mode: isWindows ? undefined : 0o755 });
-  console.log(`📝 Post-commit hook installed (${hookName})`);
-}
-
 // ─── Sync command ────────────────────────────────────────────────────
 
 async function runSync() {
+  console.log(title(banner('🔁', 'Sync')) + '\n');
   try {
     const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
     if (!templatePath) {
@@ -808,15 +817,51 @@ async function runSync() {
     const { GSDKnowledgeSync } = require(templatePath);
     const sync = new GSDKnowledgeSync(config);
     await sync.init();
-    const summary = await sync.syncToGsdMemory();
-    console.log(`✅ Sync complete: ${summary.total} indexed, ${summary.deleted || 0} orphans deleted`);
+    // Progress bar: a live bar on stderr (only when stdout/stderr is a terminal),
+    // so piped/non-TTY output stays clean and integration tests are unaffected.
+    const onProgress = progressRenderer();
+    // Hold the sync lock so a detached lazy-sync child is detectable by later
+    // context/retrieval calls (cross-process in-flight guard).
+    await sync.acquireSyncLock();
+    let summary;
+    try {
+      summary = await sync.syncToGsdMemory({ onProgress });
+    } finally {
+      await sync.releaseSyncLock();
+    }
+    if (process.stderr.isTTY) process.stderr.write('\n');
+    console.log(ok(`✅ Sync complete: ${summary.total} indexed, ${summary.deleted || 0} orphans deleted`));
   } catch (err) {
-    console.error('❌ Sync failed:', err.message);
+    console.error(fail('❌ Sync failed:') + ' ' + err.message);
     process.exit(1);
   }
 }
 
 // ─── Context command ─────────────────────────────────────────────────
+
+// Lazy delta-sync trigger for retrieval entry points (R0xx / S05). It NEVER runs a
+// sync unless syncIfStale's two guards both pass (no in-flight sync AND real file
+// changes). Failures degrade to stderr only — a retrieval must never fail because
+// of a background sync attempt.
+async function triggerLazySync(sync) {
+  try {
+    // Guard 1: no sync in flight (in-process flag OR a live lock from another
+    // process). Guard 2: files really changed. Spawn a detached background sync
+    // so CLI context latency stays unchanged; the child holds the lock, so a
+    // burst of context calls triggers at most one sync (never a sync storm).
+    if (await sync.isSyncInFlight()) return;
+    if (!(await sync.hasFileChangesSinceLastSync())) return;
+    const { spawn } = require('node:child_process');
+    const child = spawn(process.execPath, [join(__dirname, 'cli.js'), 'sync'], {
+      cwd: PROJECT_ROOT,
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+  } catch (err) {
+    console.error(`[qdrant] lazy sync skipped: ${err && err.message ? err.message : String(err)}`);
+  }
+}
 
 async function runContext(query) {
   const templatePath = findFileInCliRoot('gsd-qdrant-template.js');
@@ -833,10 +878,13 @@ async function runContext(query) {
     sortChunksByPosition,
     applyRecencyBoost,
     applySymbolBoost,
+    applyBm25Boost,
     formatResultsForOutput,
     formatResultsForTable,
     formatConceptsSection,
   } = require(findFileInCliRoot('re-ranking.js') || 'src/re-ranking.js');
+  const { bm25Rescore, bm25LexicalSearch } = require(findFileInCliRoot('bm25-rescore.js') || 'src/bm25-rescore.js');
+  const { isLexicalIntent } = require(findFileInCliRoot('intent-detector.js') || 'src/intent-detector.js');
 
   // Load pattern detection
   const { getTopPatterns } = require(findFileInCliRoot('pattern-detection.js') || 'src/pattern-detection.js');
@@ -861,6 +909,11 @@ async function runContext(query) {
   const qdrantFilter = intentDetector.buildQdrantFilter(intent);
 
   const { args } = parseArgs(process.argv);
+  // Default output is TERSE (table + correlated-file index): retrieved chunk
+  // content is verbose and confusing — the agent gets full context via MCP
+  // auto_retrieve instead. Pass --show-content (or legacy --table-only is now
+  // the default) to opt into the expanded chunk dumps.
+  const showContent = args['show-content'] === true;
   const collectionName = resolveCollectionName(args);
   if (!collectionName) {
     console.error('No project setup found. Run `gsd-qdrant-knowledge setup` to initialize.');
@@ -913,6 +966,30 @@ async function runContext(query) {
 
   const totalResults = hits.length;
 
+  // Server-side BM25 re-score of the already-fetched candidates (S02-T2, D035).
+  // Monotonic-additive: it only ever ADDS a bounded +0.10 term to the presented
+  // score, so the found-list filter (on raw Qdrant score, applied below before the
+  // boosts) stays unchanged and bm25 participates only in the re-ranking/top-N
+  // ordering. Never throws: a missing full-text index or a failed text query
+  // degrades to an empty map (bm25=0) and logs an observable skipped signal to stderr.
+  let bm25Map;
+  try {
+    const rescore = await bm25Rescore(sync.client, sync.collectionName, hits.map(h => h.id), query, {
+      logger: (event) => {
+        if (event && event.kind === 'skipped') {
+          console.error(`[qdrant] bm25 re-score skipped: ${event.reason}`);
+        }
+      },
+    });
+    bm25Map = rescore.map;
+    if (!rescore.skipped) {
+      console.error(`[qdrant] bm25 re-score: ${rescore.reScored} re-scored, 0 skipped`);
+    }
+  } catch (err) {
+    bm25Map = new Map();
+    console.error(`[qdrant] bm25 re-score skipped: ${err && err.message ? err.message : 'unknown error'}`);
+  }
+
   // Filter on raw Qdrant score (same as MCP) — boosts applied after for ranking
   const aboveThreshold = hits.filter(h => h.score >= SCORE_THRESHOLD).length;
   let rankedHits = hits.filter(hit => hit.score >= SCORE_THRESHOLD);
@@ -922,9 +999,49 @@ async function runContext(query) {
 
   rankedHits = sortChunksByPosition(rankedHits);
 
-  let rankedResults = rankedHits.map(hit => ({ ...hit.payload, score: hit.score, _query: query }));
+  // ── Hybrid BM25 union (S05) ──────────────────────────────────────────────
+  // Gated by morphological lexical intent (no hardcoded keywords). When the query
+  // is identifier-dominant, run an autonomous BM25 text query WITHOUT a has_id filter
+  // so identifier-bearing chunks the dense embedding missed can ENTER the pool. They
+  // are added post-threshold (so the found-list threshold on dense hits is unchanged)
+  // and carry their normalized BM25 score, capped at QDRANT_LEXICAL_LIMIT (default 3)
+  // to keep the accumulated context lean. Never-throw: a missing index degrades to 0.
+  if (isLexicalIntent(query)) {
+    const lexLimit = parseInt(process.env.QDRANT_LEXICAL_LIMIT || '3', 10);
+    const denseIds = new Set(rankedHits.map((h) => h.id));
+    try {
+      const lex = await bm25LexicalSearch(sync.client, sync.collectionName, query, lexLimit, {
+        logger: (event) => {
+          if (event && event.kind === 'lexical-skipped') {
+            console.error(`[qdrant] bm25 lexical search skipped: ${event.reason}`);
+          }
+        },
+      });
+      if (!lex.skipped) {
+        let added = 0;
+        for (const lp of lex.points) {
+          if (!denseIds.has(lp.id)) {
+            rankedHits.push({ id: lp.id, payload: lp.payload, score: lp.norm });
+            added += 1;
+          }
+          // Carry BM25 for NEW ids only — never clobber the dense re-score contribution.
+          if (!bm25Map.has(lp.id)) bm25Map.set(lp.id, lp.norm);
+        }
+        if (process.env.GSD_QDRANT_VERBOSE === '1') {
+          console.error(`[qdrant] bm25 lexical union: +${added} identifier-bearing (lexical intent)`);
+        }
+      }
+    } catch (err) {
+      console.error(`[qdrant] bm25 lexical search skipped: ${err && err.message ? err.message : 'unknown error'}`);
+    }
+  }
+
+  // Carry the point id so applyBm25Boost can look up the normalized BM25 contribution.
+  let rankedResults = rankedHits.map(hit => ({ ...hit.payload, score: hit.score, _query: query, id: hit.id }));
   applyRecencyBoost(rankedResults, 30, query);
   applySymbolBoost(rankedResults, query);
+  // Never-subtractive BM25 boost (mirrors the composite bm25Term, bounded +0.10).
+  applyBm25Boost(rankedResults, bm25Map);
 
   const ranked = rankedResults
     .sort((a, b) => b.score - a.score)
@@ -965,10 +1082,13 @@ async function runContext(query) {
     // Silent failure
   }
 
-  // Print the expanded context as a markdown content section — the table never
-  // shows content, so without this the expanded chunks could never reach an agent.
-  // Section order follows formatResultsForOutput result order (found-first,
-  // adjacency right after its hit); falsy content is skipped.
+  // Print the expanded context as a markdown content section ONLY on --show-content.
+  // Default CLI output stays terse (table + correlated index); the agent receives real
+  // chunk content through MCP auto_retrieve, so the CLI dump is opt-in (R008).
+  if (!showContent) {
+    await triggerLazySync(sync);
+    return;
+  }
   try {
     let section = '';
     if (coverage && coverage.length > 0) {
@@ -997,60 +1117,79 @@ async function runContext(query) {
   } catch (contentErr) {
     // Silent failure — content section omitted
   }
+  await triggerLazySync(sync);
 }
 
 // ─── Command registry (single source of truth for the help catalog — D010) ─
-// Each entry carries only flags that actually parse on the CLI; chunk knobs
-// (QDRANT_CHUNK_MAX/OVERLAP) are env/config only and are not listed here.
+// Each entry lists ONLY flags that actually parse on the CLI for that command
+// (see parseCliConfigFlags / resolveCollectionName / resolveQdrantUrl). Chunk
+// knobs (--chunk-max/--chunk-overlap) are index-time: they apply to setup and
+// sync, not to retrieval (--qdrant-url applies wherever resolveQdrantUrl runs).
 const COMMAND_REGISTRY = [
   { title: 'Setup and lifecycle', commands: [
-    { cmd: 'setup', usage: 'setup [--project <path>] [--collection <name>] [--force]',
-      flags: ['--project', '--collection', '--force'],
-      description: 'Configure GSD integration for a project: .mcp.json, MCP registration, git hooks, knowledge instructions, and initial sync of .gsd docs' },
-    { cmd: 'migrate', usage: 'migrate',
-      flags: [],
+    { cmd: 'setup', usage: 'setup [--project <path>] [--collection <name>] [--force] [--qdrant-url <url>] [--quantization turbo|none] [--turbo-bits bits8|bits4] [--chunk-max <n>] [--chunk-overlap <n>]',
+      flags: ['--project', '--collection', '--force', '--qdrant-url', '--quantization', '--turbo-bits', '--chunk-max', '--chunk-overlap'],
+      description: 'Configure GSD integration for a project: .mcp.json, MCP registration, knowledge instructions, and initial sync of .gsd docs (--project: target dir — config files and MCP registration are written there)' },
+    { cmd: 'migrate', usage: 'migrate [--project <path>]',
+      flags: ['--project'],
       description: 'Remove old gsd-qdrant-knowledge/ install directories left by previous versions' },
-    { cmd: 'uninstall', usage: 'uninstall',
-      flags: [],
-      description: 'Remove project artifacts: Qdrant points, MCP registration, git hooks, and knowledge instructions' },
+    { cmd: 'uninstall', usage: 'uninstall [--project <path>] [--collection <name>]',
+      flags: ['--project', '--collection'],
+      description: 'Remove project artifacts: Qdrant points, MCP registration, sync runtime state (sync-state + sync lock), legacy git hooks, and knowledge instructions' },
   ]},
   { title: 'Indexing and search', commands: [
-    { cmd: 'sync', usage: 'sync [--collection <name>]',
-      flags: ['--collection'],
+    { cmd: 'sync', usage: 'sync [--collection <name>] [--qdrant-url <url>] [--quantization turbo|none] [--turbo-bits bits8|bits4] [--chunk-max <n>] [--chunk-overlap <n>]',
+      flags: ['--collection', '--qdrant-url', '--quantization', '--turbo-bits', '--chunk-max', '--chunk-overlap'],
       description: 'Re-index GSD project documents into the collection: delete old points, re-embed current docs' },
-    { cmd: 'context', usage: 'context <query>',
-      flags: [],
-      description: 'Build search context for a query against the collection and print matching chunks with expansion' },
+    { cmd: 'context', usage: 'context <query> [--show-content] [--collection <name>] [--qdrant-url <url>]',
+      flags: ['--show-content', '--collection', '--qdrant-url'],
+      description: 'Build search context for a query; prints the results table + correlated-file index (add --show-content for expanded chunk dumps)' },
   ]},
   { title: 'Inspection', commands: [
-    { cmd: 'status', usage: 'status [--collection <name>]',
-      flags: ['--collection'],
+    { cmd: 'status', usage: 'status [--collection <name>] [--qdrant-url <url>]',
+      flags: ['--collection', '--qdrant-url'],
       description: 'Show Qdrant collection stats, server reachability, and MCP registration status' },
   ]},
   { title: 'Collections', commands: [
-    { cmd: 'delete', usage: 'delete <collection-name>',
-      flags: [],
+    { cmd: 'delete', usage: 'delete <collection-name> [--qdrant-url <url>]',
+      flags: ['--qdrant-url'],
       description: 'Delete a Qdrant collection (irreversible; asks for confirmation)' },
   ]},
 ]
 
 function printHelpCatalog() {
   const out = []
-  out.push('gsd-qdrant-knowledge — GSD project knowledge via a local Qdrant collection')
-  out.push('Usage: gsd-qdrant-knowledge <command> [options]   (no command = setup)')
+  out.push(colorize(`${CLI_NAME} — GSD project knowledge via a local Qdrant collection`, ANSI.bold + ANSI.cyan))
+  out.push(dim('Usage: gsd-qdrant-knowledge <command> [options]   (no command = setup)'))
   out.push('')
   for (const group of COMMAND_REGISTRY) {
-    out.push(group.title)
+    out.push(title(group.title))
     for (const entry of group.commands) {
-      out.push('  ' + entry.cmd.padEnd(10) + '  ' + entry.usage + '  — ' + entry.description)
+      out.push('  ' + colorize(entry.cmd.padEnd(10), ANSI.bold + ANSI.green) + '  ' + colorize(entry.usage, ANSI.cyan) + dim('  — ') + entry.description)
     }
     out.push('')
   }
-  out.push('Options')
-  out.push('  --version, -v   Print the tool version and exit')
-  out.push('  --help, -h      Print this command catalog and exit')
-  out.push('  GSD_QDRANT_VERBOSE=true   Extra diagnostic logging (verbose mode)')
-  out.push('  QDRANT_URL="..."          Qdrant endpoint used by setup/sync/status (default: ' + DEFAULT_QDRANT_URL + ')')
+  out.push(title('Options'))
+  out.push('  ' + colorize('--version, -v', ANSI.bold + ANSI.green) + '   Print the tool version and exit')
+  out.push('  ' + colorize('--help, -h', ANSI.bold + ANSI.green) + '      Print this command catalog and exit')
+  out.push('  ' + colorize('--verbose', ANSI.bold + ANSI.green) + '         Extra diagnostic logging (same as GSD_QDRANT_VERBOSE=1)')
+  out.push('')
+  out.push(title('Storage flags (two different things)'))
+  out.push('  ' + colorize('--project <path>', ANSI.bold + ANSI.green) + '  setup/uninstall/migrate only: the project DIRECTORY the command acts')
+  out.push('                          on (default: cwd). setup writes .mcp.json + root AGENTS.md')
+  out.push('                          there and indexes it (its basename tags every point as')
+  out.push('                          project_id); uninstall/migrate remove artifacts there. Run')
+  out.push('                          sync/context/status/delete from inside the project — they read')
+  out.push('                          config from cwd/.mcp.json.')
+  out.push('  ' + colorize('--collection <name>', ANSI.bold + ANSI.green) + ' WHERE points live in Qdrant. setup writes COLLECTION_NAME into')
+  out.push('                          .mcp.json; sync/context/status/uninstall/delete READ it (the flag')
+  out.push('                          overrides only that run). Many projects can share one collection —')
+  out.push('                          points stay separated by project_id. Default: gsd_memory.')
+  out.push('')
+  out.push(title('Environment'))
+  out.push('  ' + colorize('GSD_QDRANT_VERBOSE=true', ANSI.bold + ANSI.green) + '   Extra diagnostic logging (verbose mode)')
+  out.push('  ' + colorize('QDRANT_URL="..."', ANSI.bold + ANSI.green) + '          Qdrant endpoint used by setup/sync/status (default: ' + DEFAULT_QDRANT_URL + ')')
+  out.push('  ' + colorize('COLLECTION_NAME="..."', ANSI.bold + ANSI.green) + '      Collection fallback when .mcp.json is absent')
   console.log(out.join('\n'))
 }
 
@@ -1091,8 +1230,8 @@ async function main() {
 
   if (command === 'uninstall') {
     await uninstallProjectArtifacts();
-    await removeFromGitignore(PROJECT_ROOT, `${OLD_TOOL_DIR_NAME}/`);
-    console.log('\n✅ Uninstall complete');
+    await removeFromGitignore(resolveTargetRoot(parseArgs(process.argv)), `${OLD_TOOL_DIR_NAME}/`);
+    console.log('\n' + ok('✅ Uninstall complete'));
     return;
   }
 

@@ -15,6 +15,12 @@ const SWEEP_INTERVAL_MS = 60 * 1000; // sweep every 60 seconds
 let hits = 0;
 let misses = 0;
 
+// Cache diagnostics are gated behind GSD_QDRANT_VERBOSE so a live MCP/CLI run stays
+// quiet (the `[cache] normalized` line used to print on every get/set — noise).
+function cacheLog(msg, ...args) {
+  if (process.env.GSD_QDRANT_VERBOSE === '1') console.log(msg, ...args);
+}
+
 
 
 /**
@@ -31,7 +37,7 @@ function normalizeQuery(query) {
   const filtered = tokens.filter(t => t.length > 0);
   const result = filtered.join(' ');
 
-  console.log('[cache] normalized: %s → %s', query, result); // lowercase → trim → split → filter empty → join
+  cacheLog('[cache] normalized: %s → %s', query, result); // lowercase → trim → split → filter empty → join
   return result;
 }
 
@@ -61,7 +67,7 @@ class QueryCache {
       }
     }
     if (removed > 0) {
-      console.log(`[cache] sweep: removed ${removed} expired entries, remaining=${this.store.size}`);
+      cacheLog(`[cache] sweep: removed ${removed} expired entries, remaining=${this.store.size}`);
     }
   }
 
@@ -79,7 +85,7 @@ class QueryCache {
     if (Date.now() - entry.timestamp > TTL_MS) {
       this.store.delete(normalized);
       misses++;
-      console.log(`[cache] expired: ${normalized}`);
+      cacheLog(`[cache] expired: ${normalized}`);
       return undefined;
     }
     hits++;
@@ -101,7 +107,7 @@ class QueryCache {
     if (this.store.size >= MAX_SIZE) {
       const oldestKey = this.store.keys().next().value;
       this.store.delete(oldestKey);
-      console.log(`[cache] evicted: ${oldestKey} (max size=${MAX_SIZE})`);
+      cacheLog(`[cache] evicted: ${oldestKey} (max size=${MAX_SIZE})`);
     }
 
     this.store.set(normalized, { value, timestamp: Date.now() });
@@ -126,7 +132,7 @@ class QueryCache {
   clear() {
     const size = this.store.size;
     this.store.clear();
-    console.log(`[cache] cleared: ${size} entries removed`);
+    cacheLog(`[cache] cleared: ${size} entries removed`);
   }
 
   /** Get current stats (hits, misses, size). */

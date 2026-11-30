@@ -87,7 +87,7 @@ function resolveConfig() {
     collectionName: process.env.COLLECTION_NAME || envOverrides.COLLECTION_NAME || 'gsd_memory',
     vectorName: process.env.VECTOR_NAME || envOverrides.VECTOR_NAME || 'bge-m3-1024',
     quantization: process.env.QDRANT_QUANTIZATION || envOverrides.QDRANT_QUANTIZATION || 'turbo',
-    turboBits: process.env.QDRANT_TURBO_BITS || envOverrides.QDRANT_TURBO_BITS || 'bits4',
+    turboBits: process.env.QDRANT_TURBO_BITS || envOverrides.QDRANT_TURBO_BITS || 'bits8',
   };
 }
 
@@ -101,6 +101,10 @@ const {
   sortChunksByPosition,
   formatResultsForOutput
 } = require(path.join(__dirname, '..', 're-ranking'));
+
+// Server-side BM25 re-score helper (S02-T2, D035). Shared module — zero duplication.
+const { bm25Rescore, bm25LexicalSearch } = require(path.join(__dirname, '..', 'bm25-rescore.js'));
+const { isLexicalIntent } = require(path.join(__dirname, '..', 'intent-detector.js'));
 
 // Load shared chunk-adjacency flat adapter (D014: additive export of the shared
 // chunk-expander module — the SAME implementation the CLI context command uses, so
@@ -171,7 +175,7 @@ function createMcpServer() {
         const cacheKey = `${task}|${limit}|${includeContent}`;
         const cachedResult = queryCache.get(cacheKey);
         if (cachedResult !== undefined) {
-          console.log(`[cache] hit: ${cacheKey} → serving from cache`);
+          if (process.env.GSD_QDRANT_VERBOSE === '1') console.log(`[cache] hit: ${cacheKey} → serving from cache`);
           return { content: [{ type: 'text', text: JSON.stringify(cachedResult) }] };
         }
 
@@ -212,6 +216,68 @@ function createMcpServer() {
           hits = rawHits.points;
         } catch (searchErr) {
           console.warn('[qdrant] search failed:', searchErr.message);
+        }
+
+        // Server-side BM25 re-score of the already-fetched candidates (S02-T2, D035).
+        // Monotonic-additive: bm25 only ever adds a bounded +0.10 term to the composite
+        // (the composite stays the final arbiter; thresholds and per-project dedup are
+        // unchanged). Uses the same embeddedQuery as the dense search and the candidate
+        // ids already fetched. Never throws: a missing full-text index or a failed text
+        // query degrades to an empty map (bm25=0) and logs an observable skipped signal
+        // to stderr (consistent with the CLI/template entry points).
+        let bm25Map;
+        try {
+          const rescore = await bm25Rescore(sync.client, CONFIG.collectionName, hits.map(h => h.id), embeddedQuery, {
+            logger: (event) => {
+              if (event && event.kind === 'skipped') {
+                console.error(`[qdrant] bm25 re-score skipped: ${event.reason}`);
+              }
+            },
+          });
+          bm25Map = rescore.map;
+          if (!rescore.skipped) {
+            console.error(`[qdrant] bm25 re-score: ${rescore.reScored} re-scored, 0 skipped`);
+          }
+        } catch (err) {
+          bm25Map = new Map();
+          console.error(`[qdrant] bm25 re-score skipped: ${err && err.message ? err.message : 'unknown error'}`);
+        }
+
+        // ── Hybrid BM25 union (S05) ──────────────────────────────────────────
+        // Gated by morphological lexical intent (no hardcoded keywords): on
+        // identifier-dominant queries the dense embedding is out-of-theme, so run an
+        // autonomous BM25 text query WITHOUT a has_id filter to bring identifier-bearing
+        // chunks into the pool. Their normalized BM25 score is high (top ones ~1.0) so
+        // they pass the primary threshold; capped at QDRANT_LEXICAL_LIMIT (default 3) to
+        // keep accumulated context lean. Never-throw degrade to 0.
+        if (isLexicalIntent(task)) {
+          const lexLimit = parseInt(process.env.QDRANT_LEXICAL_LIMIT || '3', 10);
+          const denseIds = new Set(hits.map((h) => h.id));
+          try {
+            const lex = await bm25LexicalSearch(sync.client, CONFIG.collectionName, embeddedQuery, lexLimit, {
+              logger: (event) => {
+                if (event && event.kind === 'lexical-skipped') {
+                  console.error(`[qdrant] bm25 lexical search skipped: ${event.reason}`);
+                }
+              },
+            });
+            if (!lex.skipped) {
+              let added = 0;
+              for (const lp of lex.points) {
+                if (!denseIds.has(lp.id)) {
+                  hits.push({ id: lp.id, payload: lp.payload, score: lp.norm });
+                  added += 1;
+                }
+                // Carry BM25 for NEW ids only — never clobber the dense re-score contribution.
+                if (!bm25Map.has(lp.id)) bm25Map.set(lp.id, lp.norm);
+              }
+              if (process.env.GSD_QDRANT_VERBOSE === '1') {
+                console.error(`[qdrant] bm25 lexical union: +${added} identifier-bearing (lexical intent)`);
+              }
+            }
+          } catch (err) {
+            console.error(`[qdrant] bm25 lexical search skipped: ${err && err.message ? err.message : 'unknown error'}`);
+          }
         }
 
         // Lexical rescue
@@ -388,6 +454,9 @@ function createMcpServer() {
               reusable: payload.reusable || false,
               projectId: payload.project_id,
               callerProjectId: projectId,
+              // Use the shared bm25 Map for the doc's own point id when present (never
+              // subtracts; absent/0 leaves the composite identical to pre-bump).
+              bm25: bm25Map.get(hit.id) || 0,
             });
             // Ensure project context docs get a score that survives threshold
             const finalScore = Math.max(composite, baseBoost * 0.85);
@@ -401,6 +470,7 @@ function createMcpServer() {
             reusable: payload.reusable || false,
             projectId: payload.project_id,
             callerProjectId: projectId,
+            bm25: bm25Map.get(hit.id) || 0,
           });
           return { ...payload, score: composite };
         });
@@ -517,7 +587,15 @@ function createMcpServer() {
         };
 
         queryCache.set(cacheKey, cachePayload);
-        console.log(`[cache] stored: ${cacheKey} (${cachePayload.totalResults} results: ${formattedCodeResults.length} code + ${formattedContextDocs.length} context)`);
+        if (process.env.GSD_QDRANT_VERBOSE === '1') console.log(`[cache] stored: ${cacheKey} (${cachePayload.totalResults} results: ${formattedCodeResults.length} code + ${formattedContextDocs.length} context)`);
+
+        // Lazy delta-sync trigger: fire-and-forget AFTER the response is built so
+        // retrieval latency stays unchanged. syncIfStale guards both conditions
+        // (no in-flight sync AND real file changes), so a sequential burst of calls
+        // triggers at most ONE sync. Errors are logged to stderr, never stdout.
+        sync.syncIfStale({ silent: true }).catch((err) => {
+          console.error(`[qdrant] lazy sync skipped: ${err && err.message ? err.message : String(err)}`);
+        });
 
         return {
           content: [

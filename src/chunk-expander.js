@@ -151,37 +151,6 @@ async function getAdjacentChunks(client, collection, parentId, chunkIndex, total
 }
 
 /**
- * Head/tail records for a file, sliced LOCALLY from records that were already fetched
- * (the batched retrieve, or any earlier fetch) — never a second network call (D002).
- * Pass the chunk-0 record as `chunk0Record` and the last-chunk record as `lastRecord`;
- * either may be null/undefined (point missing or never fetched) and that side is null.
- * Returns { head, tail } where each side is a {id, score: null, payload} record whose
- * payload.content is truncated to the first headLines / last tailLines lines and
- * decorated with role: 'head' | 'tail' plus the hit-relative markers (refIndex and
- * distanceFromHit when the hit chunk index is supplied).
- */
-function getHeaderFooter(chunk0Record, lastRecord, headLines = 10, tailLines = 10, refIndex = null, distanceFromHit = null) {
-  const build = (record, role, n, from) => {
-    if (!record) return null;
-    const payload = record.payload || {};
-    const id = Number(record.id ?? makeChunkPointId(payload.parentId, from === 'head' ? 0 : Math.max(Number(payload.totalChunks) - 1, 0)));
-    const content = sliceLines(payload.content, n, from);
-    if (content === null) return null;
-    const decorated = { ...payload };
-    decorated.content = content;
-    decorated._gsd_adjacency = true;
-    decorated.role = role;
-    if (Number.isInteger(refIndex)) decorated.refIndex = refIndex;
-    if (Number.isInteger(distanceFromHit)) decorated.distanceFromHit = distanceFromHit;
-    return { id, score: null, payload: decorated };
-  };
-  return {
-    head: build(chunk0Record, 'head', headLines, 'head'),
-    tail: build(lastRecord, 'tail', tailLines, 'tail'),
-  };
-}
-
-/**
  * Record shape mirroring a Qdrant search hit: {id, score, payload}. Retrieved points
  * have no score, so score is null — sortChunksByPosition only reads payload fields,
  * and formatResultsForOutput defaults score to null, so the adjacency records are
@@ -445,7 +414,6 @@ const exports_ = {
   expandFlatResults,
   getAdjacentChunks,
   buildAdjacencyRequests,
-  getHeaderFooter,
   makeChunkPointId,
 };
 

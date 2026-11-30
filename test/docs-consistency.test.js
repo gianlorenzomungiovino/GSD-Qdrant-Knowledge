@@ -42,6 +42,7 @@ const SETUP = readRepo('SETUP.md');
 const CHANGELOG = readRepo('CHANGELOG.md');
 const CLI_SRC = readRepo('src/cli.js');
 const RERANK_SRC = readRepo('src/re-ranking.js');
+const CONFIG_REF = readRepo('CONFIG-REFERENCE.txt');
 
 // ---------------------------------------------------------------------------
 // --- describe('budgets-code-docs');
@@ -180,6 +181,35 @@ nodeTest.test('milestone work is documented as part of the current release, not 
   assert.ok(two38 >= 0, 'CHANGELOG must keep the "## 2.3.8" heading after 2.4.0');
   assert.ok(moduleLine < two38,
     'the release work must appear before the 2.3.8 heading (folded into 2.4.0, not a new version)');
+});
+
+// ---------------------------------------------------------------------------
+// --- describe('current-behavior'); (S03-T4)
+// Anchor the docs to the CURRENT shipped behavior: Qdrant 1.20 support + bits8 default,
+// obsolete extreme TurboQuant bits (bits1 / bits1_5 / bits2) gone from the shipped docs,
+// and the current CHANGELOG region (## 2.4.0) no longer presents the Qdrant 1.19 migration
+// as present behavior (historically allowed in ## 2.3.8 and earlier sections).
+// Substring assertions (not grep -c) so the guard reads intent directly.
+// ---------------------------------------------------------------------------
+nodeTest.test('current behavior anchors docs to Qdrant 1.20 + bits8 default; obsolete bits values absent', (t) => {
+  // README & SETUP must document the current bits8 default and Qdrant 1.20 support.
+  assert.match(README, /bits8/, 'README must document the bits8 default');
+  assert.match(SETUP, /bits8/, 'SETUP must document the bits8 default');
+  assert.match(README, /1\.20/, 'README must document Qdrant 1.20 support');
+  assert.match(SETUP, /1\.20/, 'SETUP must document Qdrant 1.20 support');
+
+  // Current docs must not reference the obsolete extreme-bit TurboQuant values.
+  // Absence of the substring 'bits1' also implies absence of 'bits1_5'; 'bits2' guards bits2.
+  for (const [name, doc] of [['README.md', README], ['SETUP.md', SETUP], ['CONFIG-REFERENCE.txt', CONFIG_REF]]) {
+    notMatch(doc, /bits1/, `${name} must not reference the obsolete bits1 value`);
+    notMatch(doc, /bits2/, `${name} must not reference the obsolete bits2 value`);
+  }
+
+  // Current CHANGELOG section must not present the Qdrant 1.19 migration as present behavior.
+  const current = extractCurrentVersionSection(CHANGELOG);
+  assert.ok(current !== null, 'CHANGELOG must contain a current release section');
+  notMatch(current, /Qdrant 1\.19/, 'the current CHANGELOG section must not describe the Qdrant 1.19 migration as present behavior');
+  assert.match(current, /1\.20/, 'the current CHANGELOG section must describe Qdrant 1.20 support');
 });
 
 // ---------------------------------------------------------------------------

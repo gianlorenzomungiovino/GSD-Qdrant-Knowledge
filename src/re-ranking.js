@@ -4,7 +4,10 @@
  * Applies recency boost, path matching, and symbol/source name boosting to Qdrant search results.
  * Results with recent lastModified timestamps get a +0.05 score boost,
  * results whose source paths contain query words get an additional +0.15 boost,
- * and results containing exact token matches on symbolNames get a ×1.5 score multiplier.
+ * and results containing exact token matches on symbolNames get a ×1.2 score multiplier.
+ * (M004/S03: the redundant source-path token-overlap boost is zeroed — path matching is
+ *  already applied by applyRecencyBoost (+0.15) and code/doc identifiers are covered by
+ *  the server-side full-text index BM25.)
  */
 
 
@@ -36,22 +39,6 @@ function sourceToTokens(source) {
     .filter(Boolean);
 }
 
-function calculateSourceTokenOverlapScore(source, queryTokens) {
-  if (!source || !Array.isArray(queryTokens) || queryTokens.length === 0) return 0;
-
-  const sourceTokens = new Set(sourceToTokens(source));
-  if (sourceTokens.size === 0) return 0;
-
-  let matched = 0;
-  for (const token of queryTokens) {
-    if (sourceTokens.has(token)) matched++;
-  }
-
-  if (matched === 0) return 0;
-  if (matched === queryTokens.length) return 0.2;
-  return 0.08 * matched;
-}
-
 function calculateLexicalSignal(result, rawQuery) {
   if (!result || typeof result.score !== 'number' || !rawQuery || typeof rawQuery !== 'string') {
     return { symbolMultiplier: 1, sourceBoost: 0, matchedSymbols: 0, matchedSourceTokens: 0 };
@@ -80,9 +67,19 @@ function calculateLexicalSignal(result, rawQuery) {
     if (sourceTokens.has(token)) matchedSourceTokens++;
   }
 
+  // M004/S03 (D037/D043): the server-side full-text index BM25 (tokenizer `code`)
+  // already covers code identifiers and doc words, and path matching is already
+  // applied by applyRecencyBoost (+0.15). The redundant local lexical rescue is
+  // therefore simplified:
+  //   - symbolMultiplier drops 1.5 → 1.2 (mild, non-subtractive signal only);
+  //   - sourceBoost contribution is zeroed (returns 0 even on a source match);
+  //     matchedSourceTokens stays as a diagnostic field only.
+  // Return signature is unchanged so applySymbolBoost (CLI runContext) and the
+  // _lexicalRescue branch in gsd-qdrant-mcp/index.js stay intact and never throw.
+  // Pre-bump parity when no match: symbolMultiplier=1, sourceBoost=0.
   return {
-    symbolMultiplier: matchedSymbols > 0 ? 1.5 : 1,
-    sourceBoost: calculateSourceTokenOverlapScore(result.source, tokens),
+    symbolMultiplier: matchedSymbols > 0 ? 1.2 : 1,
+    sourceBoost: 0,
     matchedSymbols,
     matchedSourceTokens,
   };
@@ -236,6 +233,28 @@ function trimResultsByTokenBudget(results, options = {}) {
 }
 
 /**
+ * Never-subtractive server-side BM25 re-score boost (S02-T2, D035).
+ *
+ * Mirrors the bounded additive `bm25Term` in calculateCompositeScore (`bm25 * 0.10`,
+ * clamped to [0,1]) but applied to an item's presented `score` — used by the CLI
+ * runContext path, where the found-list filter stays on the raw Qdrant score before
+ * the boosts and bm25 only participates in the re-ranking/top-N ordering by adding.
+ *
+ * bm25Map is the normalized id→bounded-[0,1] Map returned by bm25Rescore. Items whose
+ * id is absent or whose bm25 is <=0 are returned unchanged, so a missing full-text
+ * index or a failed text query (empty/skipped map) leaves the path identical to
+ * pre-bump (bm25=0) and never throws. This never subtracts.
+ */
+function applyBm25Boost(results, bm25Map) {
+  if (!bm25Map || bm25Map.size === 0) return results;
+  return results.map(item => {
+    const bm25 = bm25Map.get(item.id);
+    if (!bm25 || bm25 <= 0) return item;
+    return { ...item, score: Math.min(1, item.score + bm25 * 0.10) };
+  });
+}
+
+/**
  * Sort search results: different files keep score order (desc), same file sorts by startLine asc.
  * Used by both cli.js (context command) and gsd-qdrant-mcp/index.js (auto_retrieve tool).
  * @param {Array} hits - Array of Qdrant hit objects with payload containing startLine, chunkIndex, _parent_file
@@ -366,6 +385,10 @@ function computeFileCoverage(ranked) {
  * @param {boolean} [params.reusable] - Whether the result is marked reusable (default false)
  * @param {string} [params.projectId] - Project ID of the result
  * @param {string} [params.callerProjectId] - Project ID of the caller (for cross/same-project boost)
+ * @param {number} [params.bm25] - Server-side BM25 re-score contribution, bounded [0,1] (default 0).
+ *   Monotonic-additive: it only ever ADDS a bounded +0.10 term, never subtracts, so the composite
+ *   stays the final arbiter and thresholds/budgets are unchanged (D035). With bm25 absent/0 the
+ *   result is identical to the pre-bump composite.
  * @returns {number} Composite score clamped to [0, 1]
  */
 function calculateCompositeScore({
@@ -375,6 +398,7 @@ function calculateCompositeScore({
   reusable = false,
   projectId,
   callerProjectId,
+  bm25 = 0,
 }) {
   const now = Date.now();
 
@@ -395,8 +419,12 @@ function calculateCompositeScore({
   const crossProjectBoost = projectId && projectId !== callerProjectId ? 0.06 : 0;
   const sameProjectBoost = projectId && projectId === callerProjectId ? 0.04 : 0;
 
+  // BM25 monotonic-additive contribution (bounded [0,1]): only ever adds, never subtracts.
+  // Absent/0 -> identical to the pre-bump composite (thresholds/budgets unchanged).
+  const bm25Term = Math.max(0, Math.min(1, Number(bm25) || 0)) * 0.10;
+
   // Composite score
-  const score = sim * 0.6 + recency * 0.15 + imp * 0.05 + reusableBoost + crossProjectBoost + sameProjectBoost;
+  const score = sim * 0.6 + recency * 0.15 + imp * 0.05 + reusableBoost + crossProjectBoost + sameProjectBoost + bm25Term;
 
   return Math.max(0, Math.min(1, score));
 }
@@ -413,8 +441,41 @@ function calculateCompositeScore({
  * @param {object} topPatterns - Pattern detection result { categories: { [category]: [label] } }
  * @returns {{ header: string, table: string, footers: string }} Formatted output components
  */
+// ── ANSI styling helpers ────────────────────────────────────────────
+// Colours are emitted only when stdout is a real terminal (or GSD_QDRANT_COLOR
+// is forced). Piped output (tests, non-TTY) stays plain, so the shipped
+// integration tests that grep for box borders keep matching unchanged.
+const ANSI = {
+  bold: '\x1b[1m', dim: '\x1b[2m', cyan: '\x1b[36m', yellow: '\x1b[33m',
+  magenta: '\x1b[35m', green: '\x1b[32m', red: '\x1b[31m', reset: '\x1b[0m',
+  brightCyan: '\x1b[96m', brightGreen: '\x1b[92m', brightYellow: '\x1b[93m',
+};
+function colorOn() {
+  const env = process.env.GSD_QDRANT_COLOR;
+  if (env === 'never') return false;
+  if (env === 'always') return true;
+  return !!(typeof process !== 'undefined' && process.stdout && process.stdout.isTTY);
+}
+function colorize(text, code) {
+  if (!code || !colorOn()) return text;
+  return code + text + ANSI.reset;
+}
+// Visible width of a string ignoring ANSI escape codes.
+function visibleLen(s) {
+  return String(s).replace(/\x1b\[[0-9;]*m/g, '').length;
+}
+function truncate(str, width) {
+  const s = String(str);
+  if (s.length <= width) return s;
+  return s.slice(0, Math.max(width - 1, 0)) + '…';
+}
+function padCell(visibleStr, width, code) {
+  const pad = Math.max(width - visibleStr.length, 0);
+  return (code ? colorize(visibleStr, code) : visibleStr) + ' '.repeat(pad);
+}
+
 function formatResultsForTable(rankedResults, topPatterns) {
-  // ── Header: detected patterns in bold ──────────────────────────────
+  // ── Header: detected patterns in bold cyan ─────────────────────────
   let header = '';
   try {
     const cats = topPatterns && topPatterns.categories ? topPatterns.categories : {};
@@ -422,65 +483,98 @@ function formatResultsForTable(rankedResults, topPatterns) {
       Array.isArray(arr) ? arr.map(item => typeof item === 'string' ? item : item.label) : []
     );
     if (allLabels.length > 0) {
-      header = '**Detected patterns:** ' + allLabels.join(', ') + '\n\n';
+      header = colorize('Detected patterns: ' + allLabels.join(', '), ANSI.bold + ANSI.cyan) + '\n\n';
     }
   } catch (_) { /* non-fatal — proceed without header */ }
 
   // ── Build rows first, then compute column widths ───────────────────
+  // File column is a PLANED relative path (no markdown anchor) so a terminal
+  // never wraps mid-token: the `[path](#anchor)` form broke the box on long
+  // paths. Paths are truncated to the fitted column width.
   const rows = [];
   try {
     if (rankedResults && Array.isArray(rankedResults)) {
       for (const result of rankedResults) {
         if (!result) {
-          rows.push({ file: '—', desc: '—', project: '—', technique: '—', fileLink: '—' });
+          rows.push({ file: '—', desc: '—', project: '—', technique: '—' });
           continue;
         }
-
-        // File: source path as relative markdown link
         const source = result.source || '—';
-        const fileLink = source !== '—'
-          ? `[${source}](#${source.replace(/[^a-zA-Z0-9]/g, '_')})`
-          : '—';
-
-        // Descrizione: summary truncated to ~80 chars
         const summary = result.summary || '—';
         const desc = summary.length > 80 ? summary.slice(0, 77) + '...' : summary;
-
-        // Progetto: project_id or '—'
         const project = result.project_id || '—';
-
-        // Tecnica: type/language (e.g. 'code/TypeScript', 'doc/markdown')
         const type = result.type || 'unknown';
         const language = result.language || '';
         const technique = language ? `${type}/${language}` : type;
-
-        rows.push({ file: source, desc, project, technique, fileLink });
+        rows.push({ file: source, desc, project, technique });
       }
     }
   } catch (_) { /* non-fatal — rows may be partial */ }
 
-  // ── Compute column widths from content ─────────────────────────────
-  const colWidths = { file: 5, desc: 11, project: 9, technique: 9 };
+  // ── Compute + FIT column widths: span the full terminal width ──────────
+  // Columns grow to their content length (uncapped) and are scaled to fill the
+  // terminal; text is truncated ONLY when the terminal is too narrow.
+  const floors = { file: 12, desc: 14, project: 10, technique: 8 };
+  const headerMin = { file: 'File'.length + 1, desc: 'Descrizione'.length + 1, project: 'Progetto'.length + 1, technique: 'Tecnica'.length + 1 }
+  const desired = { file: 0, desc: 0, project: 0, technique: 0 };
   for (const row of rows) {
-    const fileLen = row.fileLink.length;
-    const descLen = row.desc.length;
-    const projectLen = row.project.length;
-    const techniqueLen = row.technique.length;
-    colWidths.file = Math.max(colWidths.file, fileLen);
-    colWidths.desc = Math.max(colWidths.desc, descLen);
-    colWidths.project = Math.max(colWidths.project, projectLen);
-    colWidths.technique = Math.max(colWidths.technique, techniqueLen);
+    desired.file = Math.max(desired.file, row.file.length);
+    desired.desc = Math.max(desired.desc, row.desc.length);
+    desired.project = Math.max(desired.project, row.project.length);
+    desired.technique = Math.max(desired.technique, row.technique.length);
   }
+  desired.file = Math.max(desired.file + 1, headerMin.file, floors.file);
+  desired.desc = Math.max(desired.desc + 1, headerMin.desc, floors.desc);
+  desired.project = Math.max(desired.project + 1, headerMin.project, floors.project);
+  desired.technique = Math.max(desired.technique + 1, headerMin.technique, floors.technique);
 
-  // ── Render table with aligned columns ──────────────────────────────
-  const sep = (w) => '-'.repeat(Math.max(w, 1));
-  let table = `| ${padRight('File', colWidths.file)} | ${padRight('Descrizione', colWidths.desc)} | ${padRight('Progetto', colWidths.project)} | ${padRight('Tecnica', colWidths.technique)} |\n`;
-  table += `| ${sep(colWidths.file)} | ${sep(colWidths.desc)} | ${sep(colWidths.project)} | ${sep(colWidths.technique)} |\n`;
+  const terminalCols = (typeof process !== 'undefined' && process.stdout && process.stdout.columns) || 80;
+  // 5 = corners (2) + separators (n-1=3): rows and borders share this exact width
+  const avail = Math.max(floors.file + floors.desc + floors.project + floors.technique, terminalCols - 5);
+  const sum = () => desired.file + desired.desc + desired.project + desired.technique;
+  // Scale to avail: grow columns proportionally if there is spare width, shrink
+  // proportionally (never below floors) if the terminal is too narrow.
+  const w = { ...desired };
+  if (sum() < avail) {
+    const extra = avail - sum();
+    for (const c of ['file', 'desc', 'project', 'technique']) {
+      w[c] = desired[c] + Math.round(extra * (desired[c] / sum()));
+    }
+  } else if (sum() > avail) {
+    const scale = avail / sum();
+    for (const c of ['file', 'desc', 'project', 'technique']) {
+      w[c] = Math.max(floors[c], Math.floor(desired[c] * scale));
+    }
+    // top up the remainder onto the file column so the table spans avail exactly
+    let total = w.file + w.desc + w.project + w.technique;
+    if (total < avail) w.file += avail - total;
+  }
+  const widths = [w.file, w.desc, w.project, w.technique];
 
+  // ── Render ASCII box-drawing table with ANSI colours (bold header row) ──
+  // Borders bold bright cyan so they stand out from the plain cell text. Each cell
+  // occupies exactly its column width (' ' + padded content), so rows align with the
+  // border corners (no stray wrap).
+  const borderColor = ANSI.bold; // uniform white borders + intersections
+  const sep = (wd) => colorize('─'.repeat(Math.max(wd, 1)), borderColor);
+  const border = (left, mid, right) => left + widths.map(sep).join(mid) + right + '\n';
+  const bar = colorize('│', borderColor);
+  const cell = (content, wd, code) => {
+    const v = truncate(content, wd - 1);
+    return ' ' + (code ? colorize(v, code) : v) + ' '.repeat(Math.max((wd - 1) - v.length, 0));
+  };
+  const rowLine = (cells, codes) =>
+    bar + cells.map((c, i) => cell(c, widths[i], codes[i])).join(bar) + bar + '\n';
+
+  let table = border('┌', '┬', '┐');
+  table += rowLine(['File', 'Descrizione', 'Progetto', 'Tecnica'],
+    [ANSI.bold + ANSI.cyan, ANSI.bold + ANSI.cyan, ANSI.bold + ANSI.cyan, ANSI.bold + ANSI.cyan]);
+  table += border('├', '┼', '┤');
   for (const row of rows) {
-    table += `| ${padRight(row.fileLink, colWidths.file)} | ${padRight(row.desc, colWidths.desc)} | ${padRight(row.project, colWidths.project)} | ${padRight(row.technique, colWidths.technique)} |\n`;
+    table += rowLine([row.file, row.desc, row.project, row.technique],
+      [ANSI.cyan, '', ANSI.yellow, ANSI.magenta]);
   }
-
+  table += border('└', '┴', '┘');
   table += '\n';
 
   // ── Footers: empty — file content snippets are NOT printed in CLI output ──
@@ -488,11 +582,6 @@ function formatResultsForTable(rankedResults, topPatterns) {
   let footers = '';
 
   return { header, table, footers };
-}
-
-function padRight(str, width) {
-  const s = String(str);
-  return s.length >= width ? s : s + ' '.repeat(width - s.length);
 }
 
 /**
@@ -523,7 +612,7 @@ function formatConceptsSection(concepts, relatedDocs) {
   // ── Concepts section ─────────────────────────────────────────────────
   try {
     if (conceptList.length > 0) {
-      output += '\n## Elementi correlati\n\n';
+      output += '\n' + colorize('## Elementi correlati', ANSI.bold + ANSI.yellow) + '\n\n';
       for (let i = 0; i < conceptList.length; i++) {
         const c = conceptList[i];
         if (!c) continue;
@@ -536,7 +625,7 @@ function formatConceptsSection(concepts, relatedDocs) {
         }
         const source = c.source || '—';
 
-        output += `${i + 1}. **${name}** — ${description}\n   - Source: ${source}\n\n`;
+        output += `${i + 1}. ${colorize(name, ANSI.bold)} — ${description}\n   - ${colorize('Source:', ANSI.dim)} ${colorize(source, ANSI.cyan)}\n\n`;
       }
     }
   } catch (err) {
@@ -546,14 +635,14 @@ function formatConceptsSection(concepts, relatedDocs) {
   // ── Documentation section ────────────────────────────────────────────
   try {
     if (docGroups.length > 0) {
-      output += '\n## Documentazione correlata\n\n';
+      output += '\n' + colorize('## Documentazione correlata', ANSI.bold + ANSI.yellow) + '\n\n';
       for (const group of docGroups) {
         if (!group) continue;
 
         // GSD IDs: M001, S01, T02, etc.
         const ids = group.ids || group.id || group.sharedIds || [];
         const idsText = Array.isArray(ids) ? ids.join(', ') : String(ids);
-        output += `### GSD IDs: ${idsText}\n\n`;
+        output += colorize('### GSD IDs:', ANSI.bold + ANSI.cyan) + ` ${idsText}\n\n`;
 
         // Doc paths with descriptions
         const docPaths = group.docPaths || group.sources || group.paths || [];
@@ -566,7 +655,7 @@ function formatConceptsSection(concepts, relatedDocs) {
               ? descriptions[i]
               : '';
             const entry = desc ? `${path} — ${desc}` : path;
-            output += `- ${entry}\n`;
+            output += `- ${colorize(entry, ANSI.dim)}\n`;
           }
         } else if (docPaths) {
           output += `- ${docPaths}\n`;
@@ -585,11 +674,14 @@ function formatConceptsSection(concepts, relatedDocs) {
 module.exports = {
   applyRecencyBoost,
   applySymbolBoost,
+  applyBm25Boost,
   calculateCompositeScore,
   calculateLexicalSignal,
   trimResultsByTokenBudget,
   sortChunksByPosition,
   formatResultsForOutput,
   formatResultsForTable,
-  formatConceptsSection
-};
+  formatConceptsSection,
+  colorize,
+  ANSI,
+}

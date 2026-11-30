@@ -39,7 +39,10 @@
  * the v1 model/embedding pipeline, corpus require, golden query set, and golden-recall/
  * precision row fields are DELETED outright. The report's only quality signal is
  * ANN-vs-exact recall — deltas vs the unquantized reference row are REPORTED, never
- * asserted non-zero (they may truthfully be 0.00 on small data).
+ * asserted non-zero (they may truthfully be 0.00 on small data). The recall tables
+ * published by Qdrant for bits8/bits4 are the EXTERNAL baseline cited for the quality
+ * claim (bits8 recall is close to float16; bits4 is opt-in), while the ANN-vs-exact
+ * delta itself stays measured INTERNALLY against the brute-force baseline (unchanged).
  *
  * Configs are never hardcoded: each disposable copy (gsd_test_bench_<setting>, batch
  * size <= 64 with the {points:[...]} envelope per MEM012, deleted in a finally that
@@ -73,11 +76,11 @@ const { captureCollection, computeFingerprint, evaluateGuardrail, formatFingerpr
 const { QdrantClient } = require('@qdrant/js-client-rest');
 
 const TOP_K = 5;
-const COLLECTION_PREFIX = 'gsd_test_bench_'; // every disposable copy (five settings + the placement probe) shares this prefix
+const COLLECTION_PREFIX = 'gsd_test_bench_'; // every disposable copy (three settings + the placement probe) shares this prefix
 const PROBE_COLLECTION = COLLECTION_PREFIX + 'probe'; // the no-loop placement probe (above-min path only)
-const SETTINGS = ['none', 'bits4', 'bits2', 'bits1_5', 'bits1']; // TurboQuantBitSize enum values of the installed client schema
-const BITS_PER_ELEMENT = { none: 32, bits4: 4, bits2: 2, bits1_5: 1.5, bits1: 1 };
-const BENCH_MAX_PROBES = 50; // probe cap — bounds the request count at 5 x 50 queries regardless of collection size
+const SETTINGS = ['none', 'bits8', 'bits4']; // bits8 = default (turbo8), bits4 = opt-in — Qdrant 1.20 supported enum values
+const BITS_PER_ELEMENT = { none: 32, bits8: 8, bits4: 4 };
+const BENCH_MAX_PROBES = 50; // probe cap — bounds the request count at 3 x 50 queries regardless of collection size
 const COPY_BATCH_SIZE = 64; // <= the documented upsert batch ceiling; request count scales with batches, not points
 const DEFAULT_MIN_POINTS = 2000; // guardrail default; the QDRANT_MIN_POINTS override is read ONLY at the CLI boundary
 
@@ -388,7 +391,7 @@ async function measureSetting(client, setting, snapshotPoints, baseVectorsConfig
 }
 
 // ---------------------------------------------------------------------------
-// The five-setting loop (async): select probes from the snapshot ids, build the
+// The three-setting loop (async): select probes from the snapshot ids, build the
 // in-memory float vectors once (shared by every setting — Qdrant's "Measuring
 // ANN recall" method: ground truth is collection-independent), then measure each
 // setting and compute deltas vs the 'none' reference row. Deletes every copy in
@@ -417,7 +420,7 @@ async function runBenchmarkSettings(client, snapshotPoints, baseVectorsConfig, o
 
   // Qdrant's "Measuring ANN recall" method: ground truth is collection-INDEPENDENT,
   // so the exact baseline is computed ONCE over the captured float vectors and shared
-  // by every setting (5x work saved at 10x load; the ranking never depends on a copy).
+  // by every setting (3x work saved at 10x load; the ranking never depends on a copy).
   const baselineRows = exactTopK(vectorsById, probeIds, k);
 
   const rows = [];
@@ -580,7 +583,7 @@ async function cliMain() {
     let placementText;
     if (guard.ok) {
       // Empirical placement probe (one disposable copy, deleted in the finally below) —
-      // printed, never assumed; the five-setting loop rediscovers per-setting placement itself.
+      // printed, never assumed; the three-setting loop rediscovers per-setting placement itself.
       let placementError = null;
       try {
         const label = await probeAcceptedPlacement(client, PROBE_COLLECTION, baseVectorsConfig, SETTINGS[1]);
@@ -615,7 +618,7 @@ async function cliMain() {
     process.stdout.write(`[benchmark] guard=pass min=${guard.minPoints}\n`);
 
     // Above-min path (today's 287-point collection never reaches this; at M003's end
-    // the real project collection does): five measured rows on the REAL snapshot.
+    // the real project collection does): three measured rows on the REAL snapshot.
     const rows = await runBenchmarkSettings(client, captured.points, baseVectorsConfig, { maxProbes: maxProbes, k: TOP_K });
     assertRowsCoverSettings(rows);
     for (const row of rows) process.stdout.write(`${formatBenchRow(row)}\n`);

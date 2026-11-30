@@ -311,6 +311,43 @@ function extractSearchTerms(query, filters) {
 }
 
 /**
+ * Morphological lexical/identifier intent detection — NO hardcoded vocabulary.
+ *
+ * A token is identifier-shaped when it matches generic code-identifier morphology
+ * (SCREAMING_SNAKE, snake_case, camelCase/PascalCase, dotted names), regardless of
+ * the specific words or language. A query is `lexical` when identifier-shaped tokens
+ * dominate — exactly the case where dense embedding retrieval is out-of-theme and
+ * the BM25 text index should introduce (not only re-score) results.
+ *
+ * @param {string} query
+ * @returns {boolean} true → enable hybrid BM25 union; false → intra-pool re-score only
+ */
+function isLexicalIntent(query) {
+  if (!query || typeof query !== 'string') return false;
+  // Preserve case: identifier morphology depends on capitalization, so do NOT lowercase.
+  const tokens = query.trim().split(/\s+/).filter((t) => t.length >= 2 && t.length <= 60);
+  if (tokens.length === 0) return false;
+
+  const idShape = (t) => {
+    // strip surrounding punctuation (quotes, parens) that users wrap around identifiers
+    const core = t.replace(/^["'`([\]{}<>]+|["'`)\]{}<>]+$/g, '');
+    if (!core) return false;
+    return (
+      /^[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+$/.test(core) ||            // SCREAMING_SNAKE
+      /^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(core) ||                 // snake_case
+      /^[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*$/.test(core) ||          // camelCase
+      /^[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+$/.test(core) ||        // PascalCase
+      /^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$/.test(core)           // dotted
+    );
+  };
+
+  const idCount = tokens.filter(idShape).length;
+  const ratio = idCount / tokens.length;
+  // Dominant identifier query, or short identifier query (>=2 id tokens).
+  return (idCount >= 2 && ratio >= 0.3) || ratio >= 0.5;
+}
+
+/**
  * Keyword extraction for embedding queries.
  *
  * Simple fallback: tokenize, filter noise tokens (length 2–40).
@@ -435,5 +472,6 @@ function buildQdrantFilter(intent) {
 module.exports = {
   detectIntent,
   extractKeywords,
-  buildQdrantFilter
+  buildQdrantFilter,
+  isLexicalIntent
 };
