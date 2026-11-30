@@ -10,41 +10,7 @@ An agent that reinvents the wheel every time it switches projects? Not anymore. 
 
 ## How It Works
 
-```
-  ┌──────────────────┐
-  │  .gsd/*.md       │
-  │  source code     │
-  │  (all projects)  │
-  └──────────────────┘
-            │
-            │  sync / lazy delta-sync on retrieval
-            ▼
-  ┌──────────────────┐
-  │  Qdrant          │
-  │  collection      │
-  │  (per-project)   │
-  └──────────────────┘
-            │
-            │  search + re-rank
-            │  (CLI context / MCP auto_retrieve)
-            ▼
-  ┌──────────────────┐
-  │  flat search +   │
-  │  hybrid lexical  │
-  │  union +         │
-  │  re-ranking      │
-  └──────────────────┘
-            │
-            │  chunk adjacency expansion
-            │  (found + ±3 adjacent + head/tail)
-            ▼
-  ┌──────────────────┐
-  │  agent context   │
-  │  (full chunks +  │
-  │   adjacent +     │
-  │   head/tail)     │
-  └──────────────────┘
-```
+![Flow: sources → per-project Qdrant collection → agent context](docs/social-banner.png)
 
 Two loops run on their own, and neither needs your attention:
 
