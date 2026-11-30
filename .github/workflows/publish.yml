@@ -1,0 +1,34 @@
+name: Publish npm
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    # OIDC trust to npm — no NPM_TOKEN secret is required.
+    # The npm Trusted Publisher must point to THIS filename (publish.yml).
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test before publishing
+        run: npm test
+
+      - name: Publish to npm (OIDC + provenance)
+        # --provenance: attest provenance via the OIDC token issued by GitHub.
+        # --access public: package is unscoped, publish as public.
+        run: npm publish --provenance --access public
