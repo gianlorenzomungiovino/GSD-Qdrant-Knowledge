@@ -4,6 +4,7 @@ const { QdrantClient } = require('@qdrant/js-client-rest');
 const { promises: fs, existsSync } = require('fs');
 const { join, basename, extname, relative, dirname, resolve } = require('path');
 const crypto = require('crypto');
+const childProcess = require('node:child_process');
 const { calculateCompositeScore } = require('./re-ranking');
 const { bm25Rescore, bm25LexicalSearch } = require('./bm25-rescore');
 const { isLexicalIntent } = require('./intent-detector');
@@ -214,6 +215,10 @@ class GSDKnowledgeSync {
     this.turboBits = cfg.QDRANT_TURBO_BITS;
     this.turboAlwaysRam = process.env.QDRANT_TURBO_ALWAYS_RAM !== 'false'; // default: true
     this.pipeline = null;
+    // Isolated-sync delegation guard (M005/S01): true while a detached sync child
+    // has been spawned but has not closed yet. Set SYNCHRONOUSLY before the spawn
+    // so a burst cannot double-spawn in the window before the child writes the lock.
+    this._syncDelegatePending = false;
   }
 
   /**
@@ -325,10 +330,10 @@ class GSDKnowledgeSync {
 
       // Dimension mismatch — model changed (e.g. codebert-768 → bge-m3-1024).
       if (namedVector && namedVector.size !== this.embeddingDimensions) {
-        console.log(`[qdrant] Vector dimension mismatch: ${this.collectionName} has ${namedVector.size}-dim (${this.vectorName}), need ${this.embeddingDimensions}. Recreating collection...`);
+        console.error(`[qdrant] Vector dimension mismatch: ${this.collectionName} has ${namedVector.size}-dim (${this.vectorName}), need ${this.embeddingDimensions}. Recreating collection...`);
         await this.client.deleteCollection(collectionName);
         await this.client.createCollection(collectionName, collectionConfig);
-        console.log(`[qdrant] Collection ${collectionName} recreated with ${this.vectorName} (${this.embeddingDimensions}-dim). Full re-index required.`);
+        console.error(`[qdrant] Collection ${collectionName} recreated with ${this.vectorName} (${this.embeddingDimensions}-dim). Full re-index required.`);
         await this.ensureFullTextIndex(collectionName);
 
         // Reset sync state to force full re-index
@@ -359,10 +364,10 @@ class GSDKnowledgeSync {
       return;
     } catch (err) {
       if (err.status === 404) {
-        console.log(`[qdrant] Creating collection ${collectionName} with ${this.vectorName} (${this.embeddingDimensions}-dim, Cosine)`);
+        console.error(`[qdrant] Creating collection ${collectionName} with ${this.vectorName} (${this.embeddingDimensions}-dim, Cosine)`);
         if (this.quantizationEnabled) {
           const comp = turboCompressionRatio(this.turboBits);
-          console.log(`[qdrant] TurboQuant enabled: ${this.turboBits} (${comp || 'compression unknown'} vs F32)`);
+          console.error(`[qdrant] TurboQuant enabled: ${this.turboBits} (${comp || 'compression unknown'} vs F32)`);
         }
         await this.client.createCollection(collectionName, collectionConfig);
         await this.ensureFullTextIndex(collectionName);
@@ -437,7 +442,7 @@ class GSDKnowledgeSync {
         },
         wait: true,
       });
-      console.log(`[qdrant] full-text BM25 index on 'content' (tokenizer=code)`);
+      console.error(`[qdrant] full-text BM25 index on 'content' (tokenizer=code)`);
     } catch (err) {
       console.warn(`[qdrant] full-text BM25 index on 'content' skipped: ${err && err.message ? String(err.message) : String(err)}`);
     }
@@ -496,6 +501,14 @@ class GSDKnowledgeSync {
     const seenIds = new Set();
     let updated = 0;
     let fileIndex = 0;
+
+    // D049 bounded sync: fixed files-per-sync cap. Files that still need embedding
+    // once the cap is reached are DEFERRED to the next sync (lastSync is NOT
+    // advanced, orphan cleanup is skipped — see the end-of-sync block).
+    const fileCap = this.getSyncFileCap();
+    let embeddedFiles = 0;
+    let capReached = false;
+    const deferredFiles = [];
     
     // Load sync state — if collection is empty, start with a fresh state
     let syncState = collectionEmpty ? {} : await this.loadSyncState();
@@ -554,6 +567,14 @@ class GSDKnowledgeSync {
         continue;
       }
       
+      // Cap guard (D049): this file still needs embedding but the budget is spent —
+      // defer it to the next sync instead of embedding.
+      if (capReached) {
+        deferredFiles.push(relPath);
+        if (onProgress) onProgress(docFileIndex + fileIndex, totalFiles);
+        continue;
+      }
+
       verboseSync(`[sync] doc ${docFileIndex}/${mdFiles.length}: ${relPath}`);
       
       // Delete old chunks for this file before re-indexing
@@ -565,24 +586,28 @@ class GSDKnowledgeSync {
       const docForcedCuts = chunks.filter((c) => c.endBoundary === 'forced').length;
       if (docForcedCuts > 0) verboseSync(`[sync] forced-cuts ${docForcedCuts} for ${relPath}`);
       
+      // Build all chunk items first (same payload + same embedding text as before),
+      // then embed in fixed-size batches and upsert incrementally (D049).
+      const docItems = [];
       for (let i = 0; i < chunks.length; i++) {
-        const chunkId = this.makeChunkPointId(id, i);
-        
         const chunkPayload = await this.buildChunkedDocPayload(
           filePath, content, relPath, docFileIndex, i, chunks.length, chunks[i]
         );
-        const vector = await this.embedText(this.buildChunkedDocText(relPath, content, chunkPayload));
-
-        await this.client.upsert(this.collectionName, { points: [{ id: chunkId, vector: { [this.vectorName]: vector }, payload: chunkPayload }] });
-
-        if ((i + 1) % 10 === 0 || i === chunks.length - 1) {
-          verboseSync(`[sync] doc chunk ${i + 1}/${chunks.length} indexed for ${relPath}`);
-        }
-        if (onProgress) onProgress(docFileIndex + fileIndex - 1 + (i + 1) / chunks.length, totalFiles);
+        docItems.push({
+          id: this.makeChunkPointId(id, i),
+          text: this.buildChunkedDocText(relPath, content, chunkPayload),
+          payload: chunkPayload,
+        });
       }
+      await this.embedUpsertInBatches(docItems, (doneChunks) => {
+        verboseSync(`[sync] doc chunk ${doneChunks}/${chunks.length} indexed for ${relPath}`);
+        if (onProgress) onProgress(docFileIndex + fileIndex - 1 + doneChunks / chunks.length, totalFiles);
+      });
       
       syncState[this.indexedFileKey('doc', relPath)] = { path: relPath, type: 'doc', hash };
       updated += 1;
+      embeddedFiles += 1;
+      if (embeddedFiles >= fileCap) capReached = true;
       if (onProgress) onProgress(docFileIndex + fileIndex, totalFiles);
     }
     
@@ -607,6 +632,13 @@ class GSDKnowledgeSync {
         continue;
       }
 
+      // Cap guard (D049): budget spent — defer this file to the next sync.
+      if (capReached) {
+        deferredFiles.push(relPath);
+        if (onProgress) onProgress(docFileIndex + fileIndex, totalFiles);
+        continue;
+      }
+
       // Delete old chunks for this file before re-indexing with new content
       const parentId = this.makePointId('code', relPath);
       await this.deleteOldChunks(parentId, relPath);
@@ -619,42 +651,57 @@ class GSDKnowledgeSync {
       const forcedCuts = chunks.filter((c) => c.endBoundary === 'forced').length;
       if (forcedCuts > 0) verboseSync(`[sync] forced-cuts ${forcedCuts} for ${relPath}`);
       
+      // Build all chunk items first (same payload + same embedding text as before),
+      // then embed in fixed-size batches and upsert incrementally (D049).
+      const codeItems = [];
       for (let i = 0; i < chunks.length; i++) {
-        const chunkId = this.makeChunkPointId(parentId, i);
-        
         // Build embedding text from the chunk content + file-level metadata
         const chunkPayload = await this.buildChunkedCodePayload(
           filePath, content, relPath, docIndex, i, chunks.length, chunks[i]
         );
-        const vector = await this.embedText(this.buildChunkedCodeText(relPath, content, chunkPayload));
-
-        await this.client.upsert(this.collectionName, { points: [{ id: chunkId, vector: { [this.vectorName]: vector }, payload: chunkPayload }] });
-
-        if ((i + 1) % 10 === 0 || i === chunks.length - 1) {
-          verboseSync(`[sync] chunk ${i + 1}/${chunks.length} indexed for ${relPath}`);
-        }
-        if (onProgress) onProgress(docFileIndex + fileIndex - 1 + (i + 1) / chunks.length, totalFiles);
+        codeItems.push({
+          id: this.makeChunkPointId(parentId, i),
+          text: this.buildChunkedCodeText(relPath, content, chunkPayload),
+          payload: chunkPayload,
+        });
       }
+      await this.embedUpsertInBatches(codeItems, (doneChunks) => {
+        verboseSync(`[sync] chunk ${doneChunks}/${chunks.length} indexed for ${relPath}`);
+        if (onProgress) onProgress(docFileIndex + fileIndex - 1 + doneChunks / chunks.length, totalFiles);
+      });
       
       syncState[this.indexedFileKey('code', relPath)] = { path: relPath, type: 'code', hash: fileHash };
       updated += 1; // Count as one "file" updated (even though it creates multiple points)
+      embeddedFiles += 1;
+      if (embeddedFiles >= fileCap) capReached = true;
       verboseSync(`[sync] file done in ${Date.now() - fileStartedAt}ms: ${relPath}`);
       if (onProgress) onProgress(docFileIndex + fileIndex, totalFiles);
     }
     
-    let deleted = await this.deleteMissingPoints(seenIds, syncState);
-    
-    // Second pass: scan all points in the collection for this project and delete any
-    // that no longer have a corresponding file on disk. This catches orphans whose
-    // syncState entry was lost (corrupted state, manual file deletion, etc.).
-    const staleOrphans = await this.deleteStaleProjectPoints(seenIds);
-    deleted += staleOrphans;
-    
-    syncState.lastSync = new Date().toISOString();
+    let deleted = 0;
+    if (deferredFiles.length === 0) {
+      deleted = await this.deleteMissingPoints(seenIds, syncState);
+
+      // Second pass: scan all points in the collection for this project and delete any
+      // that no longer have a corresponding file on disk. This catches orphans whose
+      // syncState entry was lost (corrupted state, manual file deletion, etc.).
+      const staleOrphans = await this.deleteStaleProjectPoints(seenIds);
+      deleted += staleOrphans;
+
+      syncState.lastSync = new Date().toISOString();
+    } else {
+      // Cap hit (D049): seenIds is INCOMPLETE, so orphan cleanup would delete
+      // legitimate points — skip it. NOT advancing lastSync is the correctness
+      // mechanism: hasFileChangesSinceLastSync re-detects the deferred files on
+      // the next sync (new via the 'New' branch, modified via mtime > old
+      // lastSync). Hashes of already-processed files ARE saved, so the next
+      // sync does not re-embed them.
+      console.error(`[sync] file cap reached (${embeddedFiles}/${fileCap}) — deferred ${deferredFiles.length} file(s) to next sync; lastSync not advanced, orphan cleanup skipped`);
+    }
     await this.saveSyncState(syncState);
     
-    console.log(`  ✅ Updated ${updated}, deleted ${deleted}`);
-    return { total: mdFiles.length + codeFiles.length, updated, deleted };
+    console.log(`  ✅ Updated ${updated}, deleted ${deleted}${deferredFiles.length > 0 ? `, deferred ${deferredFiles.length}` : ''}`);
+    return { total: mdFiles.length + codeFiles.length, updated, deleted, deferred: deferredFiles.length };
   }
 
   // ─── Lazy delta-sync trigger (R0xx / S05) ────────────────────────────
@@ -730,8 +777,9 @@ class GSDKnowledgeSync {
   //   1. no sync currently in flight, AND
   //   2. there really are file changes since the last sync.
   // If either fails, it returns false and does nothing (no repeated sync storms).
-  // silent=true suppresses console.log so MCP stdout (JSON-RPC stream) stays clean;
-  // genuine errors still flow to console.error.
+  // options.silent is accepted but IGNORED (M005/S04): the in-process sync no longer
+  // runs inside the MCP serving process, and serving diagnostics log to stderr only,
+  // so stdout suppression is no longer needed. Kept for call-signature compatibility.
   async syncIfStale(options = {}) {
     // Guard 1: no sync in flight. Set the in-process flag synchronously BEFORE
     // any await so concurrent calls cannot both pass the probe and start two syncs
@@ -743,7 +791,6 @@ class GSDKnowledgeSync {
       return false;
     }
     await this.acquireSyncLock();
-    const restore = options.silent ? this._suppressStdout() : null;
     try {
       // Guard 2: files really changed since the last sync. Both guards must hold
       // for the sync to proceed; if either fails it is a no-op.
@@ -751,10 +798,81 @@ class GSDKnowledgeSync {
       await this.syncToGsdMemory();
       return true;
     } finally {
-      if (restore) restore();
       await this.releaseSyncLock();
       this._syncInProgress = false;
     }
+  }
+
+  // Isolated lazy delta-sync trigger (M005/S01, D048/MEM155). Does NOT run the sync
+  // in-process: it spawns a detached child (src/gsd-qdrant-sync-child.js) that owns
+  // the SAME cross-process lock, so a crash/OOM in sync can never take down the MCP
+  // stdio session. Same two guards as syncIfStale/triggerLazySync: no sync in flight
+  // AND real file changes. NEVER throws (M004 never-throw): every degradation —
+  // spawn failure included — lands on stderr only. Skip visibility is gated behind
+  // GSD_QDRANT_VERBOSE=1; failures always log.
+  async triggerIsolatedSync() {
+    try {
+      // Guard 1a: a previous delegation is still in flight (child spawned, not yet
+      // closed). Checked synchronously BEFORE any await so concurrent callers in the
+      // same tick cannot both pass.
+      if (this._syncDelegatePending === true) return false;
+      // Guard 1b: no in-flight sync (in-process flag OR live cross-process lock).
+      if (await this.isSyncInFlight()) return false;
+      // Set the pending flag BEFORE the guard-2 awaits and the spawn: it closes the
+      // window in which a burst could double-spawn before the child writes its lock.
+      this._syncDelegatePending = true;
+      // Guard 2: files really changed since the last sync.
+      if (!(await this.hasFileChangesSinceLastSync())) {
+        this._syncDelegatePending = false;
+        if (process.env.GSD_QDRANT_VERBOSE === '1') {
+          console.error('[qdrant] isolated sync skipped: no file changes since last sync');
+        }
+        return false;
+      }
+      // Truthful return: the spawner reports whether a child was ACTUALLY spawned
+      // (it never throws — a spawn failure logs to stderr and returns false).
+      return this._spawnSyncChildProcess();
+    } catch (err) {
+      // Never-throw: degrade to stderr, never propagate to the retrieval caller.
+      this._syncDelegatePending = false;
+      console.error(`[qdrant] isolated sync skipped: ${err && err.message ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  // Protected spawner seam (D048): overridable in tests to stub the child process.
+  // Spawns the standalone sync child detached; forwards its stderr (the child NEVER
+  // writes stdout) and unrefs so the parent never waits. Resets the in-process
+  // pending flag on close/error so later triggers can delegate again.
+  // Returns true when a child was actually spawned, false when the spawn itself
+  // failed (async child failures still report true — they surface via 'error').
+  _spawnSyncChildProcess() {
+    let child;
+    try {
+      child = childProcess.spawn(
+        process.execPath,
+        [join(__dirname, 'gsd-qdrant-sync-child.js'), '--project', PROJECT_ROOT],
+        { cwd: PROJECT_ROOT, detached: true, stdio: ['ignore', 'ignore', 'pipe'] },
+      );
+    } catch (err) {
+      this._syncDelegatePending = false;
+      console.error(`[qdrant] isolated sync spawn failed: ${err && err.message ? err.message : String(err)}`);
+      return false;
+    }
+    // Forward child diagnostics (stderr only — the child's stdout is 'ignore').
+    if (child.stderr && typeof child.stderr.pipe === 'function') {
+      child.stderr.pipe(process.stderr);
+    }
+    const clearPending = (err) => {
+      this._syncDelegatePending = false;
+      if (err) {
+        console.error(`[qdrant] isolated sync child error: ${err && err.message ? err.message : String(err)}`);
+      }
+    };
+    child.on('error', clearPending);
+    child.on('close', () => clearPending());
+    child.unref();
+    return true;
   }
 
   _syncLockPath() { return join(PROJECT_ROOT, '.gsd', '.qdrant-sync.lock'); }
@@ -784,12 +902,6 @@ class GSDKnowledgeSync {
 
   async releaseSyncLock() {
     try { await fs.unlink(this._syncLockPath()); } catch (_) {}
-  }
-
-  _suppressStdout() {
-    const origLog = console.log;
-    console.log = () => {};
-    return () => { console.log = origLog; };
   }
 
   async searchWithContext(query, options = {}) {
@@ -1578,6 +1690,81 @@ class GSDKnowledgeSync {
     ].filter(Boolean).join('\n');
   }
   async embedText(text) { if (this.pipeline) { const output = await this.pipeline(text, { pooling: 'mean', normalize: true }); return Array.from(output.data); } return this.generatePlaceholderEmbedding(text); }
+
+  /** D049: embedding batch size for bounded sync (GSD_QDRANT_SYNC_BATCH_SIZE, default 8, min 1; NaN-guarded). */
+  getSyncBatchSize() { const n = parseInt(process.env.GSD_QDRANT_SYNC_BATCH_SIZE, 10); return Number.isFinite(n) && n >= 1 ? n : 8; }
+  /** D049: files-per-sync cap (GSD_QDRANT_SYNC_FILE_CAP, default 50, min 1; NaN-guarded). */
+  getSyncFileCap() { const n = parseInt(process.env.GSD_QDRANT_SYNC_FILE_CAP, 10); return Number.isFinite(n) && n >= 1 ? n : 50; }
+
+  /**
+   * D049: RSS guard budget in BYTES (GSD_QDRANT_SYNC_RSS_MAX_MB, default 2048,
+   * NaN-guarded). '0' is a legal explicit budget (forces the guard to fire),
+   * so the floor is 0, not 1.
+   */
+  getSyncRssMaxBytes() {
+    const n = parseInt(process.env.GSD_QDRANT_SYNC_RSS_MAX_MB, 10);
+    const mb = Number.isFinite(n) && n >= 0 ? n : 2048;
+    return mb * 1024 * 1024;
+  }
+
+  /**
+   * D049: true when the CURRENT process RSS is above GSD_QDRANT_SYNC_RSS_MAX_MB.
+   * Testable seam — tests stub process.memoryUsage. NEVER throws: a guard that
+   * cannot read memoryUsage must not block the sync (reads as false + verbose
+   * note). The child entry uses this BEFORE taking the lock to skip gracefully.
+   */
+  isSyncRssOverBudget() {
+    try {
+      return process.memoryUsage().rss > this.getSyncRssMaxBytes();
+    } catch (err) {
+      verboseSync(`[sync] RSS guard read failed — proceeding: ${err && err.message ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  /**
+   * Embed a batch of texts in ONE feature-extraction call (D049 bounded sync).
+   * Returns one vector per input text. Batch feature-extraction output is a
+   * Tensor whose `data` is FLAT with `dims` [N, dim] — rows are sliced back out
+   * so each vector is identical to what the single-text path would produce for
+   * the same text (R012: vectors must not change). Without a pipeline it
+   * degrades to per-text placeholder embeddings (offline/test path).
+   */
+  async embedBatch(texts) {
+    if (!this.pipeline) {
+      const vectors = [];
+      for (const text of texts) vectors.push(await this.embedText(text));
+      return vectors;
+    }
+    if (texts.length === 0) return [];
+    const output = await this.pipeline(texts, { pooling: 'mean', normalize: true });
+    const first = output.data && output.data[0];
+    if (Array.isArray(first)) return Array.from(output.data, (row) => Array.from(row));
+    // Tensor data is flat with dims [N, dim] — slice per row.
+    const flat = Array.from(output.data);
+    const dims = Array.isArray(output.dims) ? output.dims : null;
+    const dim = dims && dims.length ? dims[dims.length - 1] : Math.floor(flat.length / texts.length);
+    const rows = [];
+    for (let i = 0; i < texts.length; i++) rows.push(flat.slice(i * dim, (i + 1) * dim));
+    return rows;
+  }
+
+  /**
+   * Upsert chunk items in fixed-size embedding batches — each upsert uses the
+   * mandatory { points: [...] } operation shape (MEM012). items: [{ id, text,
+   * payload }]. onBatchDone(doneChunks) fires after every upserted batch.
+   */
+  async embedUpsertInBatches(items, onBatchDone) {
+    const batchSize = this.getSyncBatchSize();
+    for (let start = 0; start < items.length; start += batchSize) {
+      const slice = items.slice(start, start + batchSize);
+      const vectors = await this.embedBatch(slice.map((it) => it.text));
+      await this.client.upsert(this.collectionName, {
+        points: slice.map((it, j) => ({ id: it.id, vector: { [this.vectorName]: vectors[j] }, payload: it.payload })),
+      });
+      if (onBatchDone) onBatchDone(Math.min(start + slice.length, items.length));
+    }
+  }
   extractMetadata(filePath, content) { const metadata = { relativePath: this.toProjectRelative(filePath) }; const titleMatch = content.match(/^#\s+(.+)$/m); if (titleMatch) metadata.title = titleMatch[1].trim(); const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---/); if (frontmatterMatch) { const dateMatch = frontmatterMatch[1].match(/date:\s+(.+)/); if (dateMatch) metadata.date = dateMatch[1].trim(); } return metadata; }
   extractGsdIds(relPath, content) { const matches = new Set(); for (const source of [relPath, content]) { const found = source.match(/\b(M\d{3}|S\d{2}|T\d{2}|R\d{3}|D\d{3})\b/g) || []; found.forEach((m) => matches.add(m)); } return [...matches]; }
   buildKeywords(relPath, content, ids) { return [...new Set([relPath, ...ids, ...((content.match(/\b[a-zA-Z][a-zA-Z0-9_-]{3,}\b/g) || []).slice(0, 80))].map((value) => value.toLowerCase()))]; }

@@ -1,6 +1,6 @@
 {
   "name": "gsd-qdrant-knowledge",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "description": "CLI per setup automatico GSD + Qdrant in qualsiasi progetto Node.js",
   "main": "src/gsd-qdrant-template.js",
   "bin": {
@@ -49,6 +49,8 @@
     "src/cli.js",
     "src/gsd-qdrant-mcp/index.js",
     "src/gsd-qdrant-mcp/package.json",
+    "src/gsd-qdrant-mcp/shared-runtime.js",
+    "src/gsd-qdrant-sync-child.js",
     "src/gsd-qdrant-template.js",
     "src/chunk-splitter.js",
     "src/chunk-expander.js",

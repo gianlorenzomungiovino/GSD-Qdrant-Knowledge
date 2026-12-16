@@ -118,17 +118,23 @@ test('hasFileChangesSinceLastSync: LICENSE doc is NOT treated as new', async () 
   assert.strictEqual(await fake.hasFileChangesSinceLastSync(), false);
 });
 
-test('syncIfStale silent suppresses console.log and restores it', async () => {
+test('syncIfStale non tocca console.log (silent accettato ma ignorato)', async () => {
+  // M005/S04: la soppressione stdout è rimossa — syncIfStale accetta {silent:true}
+  // per compatibilità di firma ma non sostituisce mai console.log. La chiamata
+  // console.log del percorso sync deve passare intatta attraverso lo spy.
   const { dir, file } = makeTempProject();
   const fake = makeStub({ lastSync: null, walkFiles: [file], dir });
   const orig = console.log;
-  let logged = '';
-  console.log = (x) => { logged += String(x); };
+  const calls = [];
+  console.log = (...args) => calls.push(args);
   try {
     fake.syncToGsdMemory = async () => { console.log('Sync complete'); return { total: 1, updated: 1, deleted: 0 }; };
-    assert.strictEqual(await fake.syncIfStale({ silent: true }), true);
-    assert.strictEqual(logged, '', 'silent sync must not emit stdout');
+    assert.strictEqual(await fake.syncIfStale({ silent: true }), true, 'return value must not change');
+    // Se _suppressStdout fosse ancora presente sostituirebbe il nostro spy con un
+    // no-op e la chiamata andrebbe persa — uno spy non vuoto prova il pass-through.
+    assert.ok(calls.length > 0, 'console.log call must pass through (no suppression)');
   } finally {
     console.log = orig;
   }
+  assert.strictEqual(console.log, orig, 'console.log must be restored');
 });

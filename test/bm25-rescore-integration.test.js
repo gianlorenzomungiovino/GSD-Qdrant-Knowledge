@@ -228,15 +228,20 @@ function runCliContext(queryText, collection, url, extraRequireArgs) {
 // 0.70 found-threshold. With a cold embedding (MEM106/L045) the very first CLI context can
 // score the fixture doc just below 0.70, so the related-docs footer is empty on a cold run.
 // netRetry above covers network errors only — NOT a score-threshold miss. Warm the embedding
-// model by repeating the context call a bounded number of times until the linked-docs marker
-// appears, WITHOUT accepting an empty/missing footer: the caller still asserts the marker, so
-// a run that never surfaces the doc fails loudly (R003 semantics preserved).
+// model by repeating the context call a bounded number of times until the marker appears, so
+// a run that never surfaces the signal fails loudly (R003 semantics preserved).
+// The marker is checked on BOTH streams: the related-docs footer goes to stdout (Step C),
+// while the BM25 skip signal goes to stderr (Step D, '[qdrant] bm25 re-score skipped:').
+// Checking only stdout made the Step-D warmup blind to its own signal: every attempt ran
+// to exhaustion, and a cold-embedding run whose dense found set stayed empty (bm25Rescore
+// returns skipped:false without logging) then failed the skip assertion — the flake this
+// fixes. The caller still asserts on the returned result, so a missing signal fails loudly.
 function runCliContextUntilMarker(queryText, collection, url, extraRequireArgs, marker, maxAttempts = 3) {
   let last = null;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const res = runCliContext(queryText, collection, url, extraRequireArgs);
     last = res;
-    if (res.stdout.includes(marker)) return res;
+    if (res.stdout.includes(marker) || res.stderr.includes(marker)) return res;
   }
   return last;
 }

@@ -163,32 +163,38 @@ nodeTest.test('ASCII diagram never ends on a dangling arrow', (t) => {
 
 // ---------------------------------------------------------------------------
 // --- describe('changelog-folded');
-nodeTest.test('milestone work is documented as part of the current release, not as a GSD diary entry', (t) => {
+nodeTest.test('release work is documented per release, not as a GSD diary entry', (t) => {
   assert.match(CHANGELOG, /^## 2\.4\.0/m, 'CHANGELOG must keep the "## 2.4.0" heading');
 
   const current = extractCurrentVersionSection(CHANGELOG);
   assert.ok(current !== null, 'CHANGELOG must contain a current release section');
-  assert.ok(!/M001|milestone/i.test(current),
-    'the current release section must not reference GSD milestones - a changelog describes releases, not the build process');
-  assert.match(current, /chunk-splitter\.js|chunk-expander\.js/,
-    'the current release section must name the modules the release shipped');
-  assert.match(current, /4000/, 'the current release section must state the shipped code budget');
+  assert.ok(!/milestone|M0\d{2}/i.test(current),
+    'the current release section must not reference GSD milestones or internal slice/task ids - a changelog describes releases, not the build process');
 
-  const currentHeading = lineIndexOf(CHANGELOG, /^## \d+\.\d+\.\d+/m);
-  const moduleMention = lineIndexOf(current, /chunk-splitter\.js|chunk-expander\.js/);
-  const moduleLine = currentHeading + moduleMention - 1;
+  // The chunk-splitter/chunk-expander work and the 4000 budget shipped in the
+  // 2.4.0 release; later patch sections must not re-anchor those history claims,
+  // so they are asserted against the explicit "## 2.4.0" section body.
+  const section240 = extractVersionSection(CHANGELOG, '2.4.0');
+  assert.ok(section240 !== null, 'CHANGELOG must contain the "## 2.4.0" section body');
+  assert.match(section240, /chunk-splitter\.js|chunk-expander\.js/,
+    'the 2.4.0 release section must name the modules that release shipped');
+  assert.match(section240, /4000/, 'the 2.4.0 release section must state the shipped code budget');
+
+  const heading240 = lineIndexOf(CHANGELOG, /^## 2\.4\.0/m);
+  const moduleMention = lineIndexOf(section240, /chunk-splitter\.js|chunk-expander\.js/);
+  const moduleLine = heading240 + moduleMention - 1;
   const two38 = lineIndexOf(CHANGELOG, /^## 2\.3\.8/m);
   assert.ok(two38 >= 0, 'CHANGELOG must keep the "## 2.3.8" heading after 2.4.0');
   assert.ok(moduleLine < two38,
-    'the release work must appear before the 2.3.8 heading (folded into 2.4.0, not a new version)');
+    'the 2.4.0 release work must appear before the 2.3.8 heading (folded into 2.4.0, not a new version)');
 });
 
 // ---------------------------------------------------------------------------
 // --- describe('current-behavior'); (S03-T4)
 // Anchor the docs to the CURRENT shipped behavior: Qdrant 1.20 support + bits8 default,
 // obsolete extreme TurboQuant bits (bits1 / bits1_5 / bits2) gone from the shipped docs,
-// and the current CHANGELOG region (## 2.4.0) no longer presents the Qdrant 1.19 migration
-// as present behavior (historically allowed in ## 2.3.8 and earlier sections).
+// and the current CHANGELOG region (the current section, e.g. ## 2.4.1) no longer presents
+// the Qdrant 1.19 migration as present behavior (historically allowed in ## 2.3.8 and earlier sections).
 // Substring assertions (not grep -c) so the guard reads intent directly.
 // ---------------------------------------------------------------------------
 nodeTest.test('current behavior anchors docs to Qdrant 1.20 + bits8 default; obsolete bits values absent', (t) => {
@@ -219,6 +225,18 @@ function extractCurrentVersionSection(text) {
   // the changelog that describes present-day behavior. Later sections are history
   // and may legitimately cite numbers that are no longer true.
   const m = text.match(/^## \d+\.\d+\.\d+.*$/m);
+  if (!m) return null;
+  const rest = text.slice(m.index + m[0].length);
+  const next = rest.match(/^## \d+\.\d+\.\d+.*$/m);
+  return next ? text.slice(m.index, m.index + m[0].length + next.index) : text.slice(m.index);
+}
+
+function extractVersionSection(text, version) {
+  // Extract one specific release section by its exact semver heading, bounded by
+  // the next "## <semver>" heading. Used to anchor history assertions (e.g. the
+  // 2.4.0 module/budget claims) independently of which section is currently first.
+  const escaped = version.replace(/\./g, '\\.');
+  const m = text.match(new RegExp('^## ' + escaped + '.*$', 'm'));
   if (!m) return null;
   const rest = text.slice(m.index + m[0].length);
   const next = rest.match(/^## \d+\.\d+\.\d+.*$/m);

@@ -12,6 +12,42 @@ An agent that reinvents the wheel every time it switches projects? Not anymore. 
 
 ![Flow: sources → per-project Qdrant collection → agent context](docs/social-banner.png)
 
+```
+  ┌──────────────────┐
+  │  .gsd/*.md       │
+  │  source code     │
+  │  (all projects)  │
+  └──────────────────┘
+            │
+            │  sync / lazy delta-sync on retrieval
+            ▼
+  ┌──────────────────┐
+  │  Qdrant          │
+  │  collection      │
+  │  (per-project)   │
+  └──────────────────┘
+            │
+            │  search + re-rank
+            │  (CLI context / MCP auto_retrieve)
+            ▼
+  ┌──────────────────┐
+  │  flat search +   │
+  │  hybrid lexical  │
+  │  union +         │
+  │  re-ranking      │
+  └──────────────────┘
+            │
+            │  chunk adjacency expansion
+            │  (found + ±3 adjacent + head/tail)
+            ▼
+  ┌──────────────────┐
+  │  agent context   │
+  │  (full chunks +  │
+  │   adjacent +     │
+  │   head/tail)     │
+  └──────────────────┘
+```
+
 Two loops run on their own, and neither needs your attention:
 
 - **Indexing** keeps each project's documentation and source code embedded into that project's own Qdrant collection, refreshed by a guarded lazy delta-sync on retrieval (unchanged files skipped by content hash). Code is cut at real syntactic boundaries — where a declaration or a section ends — never in the middle of a statement, and nothing is ever truncated away.

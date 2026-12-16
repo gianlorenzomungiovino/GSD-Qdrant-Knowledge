@@ -18,7 +18,7 @@ let misses = 0;
 // Cache diagnostics are gated behind GSD_QDRANT_VERBOSE so a live MCP/CLI run stays
 // quiet (the `[cache] normalized` line used to print on every get/set — noise).
 function cacheLog(msg, ...args) {
-  if (process.env.GSD_QDRANT_VERBOSE === '1') console.log(msg, ...args);
+  if (process.env.GSD_QDRANT_VERBOSE === '1') console.error(msg, ...args);
 }
 
 

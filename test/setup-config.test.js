@@ -96,18 +96,24 @@ nodeTest.test('setup: fresh empty collection gets turbo bits8 + BM25 code index 
   // mid-flight assertion throws. Assertions anchor on the READ config, not a needle.
   try {
     // Capture setup observability: ensureCollection logs the BM25 index creation and
-    // the bits8 compression label. Restore console.log/warn even if an assertion throws.
+    // the bits8 compression label. S04/T1 moved these diagnostics from console.log
+    // to console.error (stderr) — capture all three so the assertions anchor on
+    // CONTENT, not channel. Restore even if an assertion throws.
     const captured = [];
     const originalLog = console.log;
     const originalWarn = console.warn;
+    const originalError = console.error;
     try {
-      console.log = (...args) => { captured.push(args.map((a) => String(a)).join(' ')); };
-      console.warn = (...args) => { captured.push(args.map((a) => String(a)).join(' ')); };
+      const spy = (...args) => { captured.push(args.map((a) => String(a)).join(' ')); };
+      console.log = spy;
+      console.warn = spy;
+      console.error = spy;
       const sync = new GSDKnowledgeSync({ COLLECTION_NAME: COLLECTION, QDRANT_URL: url });
       await sync.ensureCollection(COLLECTION);
     } finally {
       console.log = originalLog;
       console.warn = originalWarn;
+      console.error = originalError;
     }
 
     // Observability: fresh creation logs bits8 (4x) compression AND the BM25 index line.

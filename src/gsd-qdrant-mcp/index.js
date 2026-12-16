@@ -114,6 +114,10 @@ const { expandFlatResults } = require(path.join(__dirname, '..', 'chunk-expander
 // Load query cache
 const { cache: queryCache } = require(path.join(__dirname, '..', 'query-cache'));
 
+// S03 hot path serving module: promise-memoized GSDKnowledgeSync singleton,
+// debounce env parser, and coalescing sync-trigger scheduler (shared-runtime.js).
+const { getSharedSync, getSyncDebounceMs, createSyncTriggerScheduler } = require(path.join(__dirname, 'shared-runtime.js'));
+
 // Read version from this package's package.json
 const MCP_PKG_PATH = path.join(__dirname, 'package.json');
 const SERVER_VERSION = (() => {
@@ -127,25 +131,34 @@ const SERVER_VERSION = (() => {
 // ─── Load GSDKnowledgeSync ──────────────────────────────────────────
 
 let GSDKnowledgeSync;
-
+let relErr;
 try {
-  // Try npm module resolution first
-  const resolved = require.resolve('gsd-qdrant-knowledge');
-  GSDKnowledgeSync = require(resolved).GSDKnowledgeSync;
-} catch (npmErr) {
+  // Relative path FIRST: the template module is always a sibling of this
+  // directory inside the package layout, and it is immune to symlink/junction
+  // installs (no package-name resolution, no node_modules walk — with a global
+  // folder install / npm link, Node resolves __dirname to the realpath, which
+  // sits outside the node_modules tree, so require.resolve-by-name can never
+  // see the package directory itself). See QDRANT-KNOWLEDGE-2.4.1-STDIO-REPORT.md.
+  const templatePath = path.join(__dirname, '..', 'gsd-qdrant-template.js');
+  GSDKnowledgeSync = require(templatePath).GSDKnowledgeSync;
+  if (!GSDKnowledgeSync) {
+    throw new Error('gsd-qdrant-template.js did not export GSDKnowledgeSync');
+  }
+} catch (err) {
+  relErr = err;
   try {
-    // Fallback: relative path from source directory
-    const indexFile = path.resolve(__dirname, '..', 'index.js');
-    if (fs.existsSync(indexFile)) {
-      GSDKnowledgeSync = require(indexFile).GSDKnowledgeSync;
-    } else {
-      throw new Error('gsd-qdrant-knowledge not found via npm resolution or relative path');
+    // Fallback for exotic layouts (bundlers, hoisted installs): resolve by
+    // package name. Fragile as a primary path (see above) — last resort only.
+    const resolved = require.resolve('gsd-qdrant-knowledge');
+    GSDKnowledgeSync = require(resolved).GSDKnowledgeSync;
+    if (!GSDKnowledgeSync) {
+      throw new Error('resolved package did not export GSDKnowledgeSync');
     }
-  } catch (fallbackErr) {
+  } catch (npmErr) {
     console.error(
-      'Failed to load GSDKnowledgeSync.\n' +
+      'Failed to load GSDKnowledgeSync (relative and npm resolution both failed).\n' +
       'Install the main package: npm install -g gsd-qdrant-knowledge\n' +
-      'Error:', fallbackErr.message
+      'relative:', relErr.message, '\nnpm:', npmErr.message
     );
     process.exit(1);
   }
@@ -158,6 +171,36 @@ function createMcpServer() {
   const server = new McpServer({
     name: 'gsd-qdrant-knowledge',
     version: SERVER_VERSION,
+  });
+
+  // ─── S03 hot path: process-level singleton + debounced sync trigger ───
+  // ONE GSDKnowledgeSync per process: the ONNX pipeline singleton is memoized
+  // (promise-memoized) inside shared-runtime, so calls 2+ of auto_retrieve /
+  // list_projects pay NO per-call init(). The factory below is invoked at most
+  // once per process and MUST await init() itself — that is the getSharedSync
+  // contract (the memo holds the factory promise, not a bare constructor call).
+  // On init failure getSharedSync resets the memo so a retry is possible on the
+  // next call, and the error propagates to the tool handler.
+  const getShared = () =>
+    getSharedSync(async () => {
+      const instance = new GSDKnowledgeSync({
+        QDRANT_URL: CONFIG.qdrantUrl,
+        COLLECTION_NAME: CONFIG.collectionName,
+        QDRANT_QUANTIZATION: CONFIG.quantization,
+        QDRANT_TURBO_BITS: CONFIG.turboBits,
+      });
+      await instance.init();
+      return instance;
+    });
+
+  // Isolated sync is DEBOUNCED instead of fired after every response:
+  // a burst of auto_retrieve calls coalesces into at most one sync child after
+  // the idle window (GSD_QDRANT_SYNC_DEBOUNCE_MS, default 15000ms). The S01/S02
+  // guards inside triggerIsolatedSync stay unchanged; fire-and-forget latency
+  // semantics are unchanged (no await on the serving path).
+  const syncScheduler = createSyncTriggerScheduler({
+    debounceMs: getSyncDebounceMs(),
+    trigger: () => getShared().then((s) => s.triggerIsolatedSync()).catch(() => {}),
   });
 
   // Tool: auto_retrieve
@@ -175,17 +218,12 @@ function createMcpServer() {
         const cacheKey = `${task}|${limit}|${includeContent}`;
         const cachedResult = queryCache.get(cacheKey);
         if (cachedResult !== undefined) {
-          if (process.env.GSD_QDRANT_VERBOSE === '1') console.log(`[cache] hit: ${cacheKey} → serving from cache`);
+          if (process.env.GSD_QDRANT_VERBOSE === '1') console.error(`[cache] hit: ${cacheKey} → serving from cache`);
           return { content: [{ type: 'text', text: JSON.stringify(cachedResult) }] };
         }
 
-        const sync = new GSDKnowledgeSync({
-          QDRANT_URL: CONFIG.qdrantUrl,
-          COLLECTION_NAME: CONFIG.collectionName,
-          QDRANT_QUANTIZATION: CONFIG.quantization,
-          QDRANT_TURBO_BITS: CONFIG.turboBits,
-        });
-        await sync.init();
+        // S03: shared process-level singleton — no per-call init()
+        const sync = await getShared();
 
         const { detectIntent, buildQdrantFilter, extractKeywords } = require(path.join(__dirname, '..', 'intent-detector'));
         const t0 = Date.now();
@@ -194,8 +232,8 @@ function createMcpServer() {
         const qdrantFilter = buildQdrantFilter(intent);
         const embeddedQuery = extractKeywords(task) || task;
 
-        console.log(`[qdrant] auto_retrieve: original_query="${task}"`);
-        console.log(`[qdrant] auto_retrieve: embedding_query="${embeddedQuery}"`);
+        console.error(`[qdrant] auto_retrieve: original_query="${task}"`);
+        console.error(`[qdrant] auto_retrieve: embedding_query="${embeddedQuery}"`);
 
         const vector = await sync.embedText(embeddedQuery);
 
@@ -311,31 +349,31 @@ function createMcpServer() {
 
         if (totalResults > 0) {
           const sortedAll = [...rescuedHits].sort((a, b) => b.score - a.score);
-          console.log(`[qdrant] auto_retrieve: total hits=${totalResults}, threshold=${SCORE_THRESHOLD.toFixed(2)}, fallback_threshold=${FALLBACK_THRESHOLD.toFixed(2)}`);
+          console.error(`[qdrant] auto_retrieve: total hits=${totalResults}, threshold=${SCORE_THRESHOLD.toFixed(2)}, fallback_threshold=${FALLBACK_THRESHOLD.toFixed(2)}`);
 
           const topN = sortedAll.slice(0, Math.min(10, totalResults));
-          console.log(`[qdrant] auto_retrieve: top-${topN.length} raw scores:`);
+          console.error(`[qdrant] auto_retrieve: top-${topN.length} raw scores:`);
           for (const h of topN) {
-            console.log(`  score=${h.score.toFixed(4)} source="${h.payload?.source || '(none)'}" project="${h.payload?.project_id || '(none)'}"`);
+            console.error(`  score=${h.score.toFixed(4)} source="${h.payload?.source || '(none)'}" project="${h.payload?.project_id || '(none)'}"`);
           }
 
           const abovePrimary = rescuedHits.filter(h => h.score >= SCORE_THRESHOLD).length;
           const aboveFallback = rescuedHits.filter(h => h.score >= FALLBACK_THRESHOLD).length;
 
           if (abovePrimary === 0 && totalResults > 0) {
-            console.log(`[qdrant] auto_retrieve: ⚠️ ZERO results at threshold ${SCORE_THRESHOLD.toFixed(2)} — all scores below cutoff`);
+            console.error(`[qdrant] auto_retrieve: ⚠️ ZERO results at threshold ${SCORE_THRESHOLD.toFixed(2)} — all scores below cutoff`);
             const maxScore = sortedAll[0]?.score || 0;
-            console.log(`[qdrant] auto_retrieve: highest score is ${maxScore.toFixed(4)}, gap to threshold=${(SCORE_THRESHOLD - maxScore).toFixed(4)}`);
+            console.error(`[qdrant] auto_retrieve: highest score is ${maxScore.toFixed(4)}, gap to threshold=${(SCORE_THRESHOLD - maxScore).toFixed(4)}`);
           } else if (abovePrimary < 2 && totalResults > 0) {
-            console.log(`[qdrant] auto_retrieve: ⚠️ Only ${abovePrimary} results at threshold — will retry with fallback`);
+            console.error(`[qdrant] auto_retrieve: ⚠️ Only ${abovePrimary} results at threshold — will retry with fallback`);
           }
         }
 
         let rankedHits = rescuedHits.filter(hit => hit.score >= SCORE_THRESHOLD);
         if (rankedHits.length < 2 && totalResults > 0) {
-          console.log(`[qdrant] auto_retrieve: fallback: only ${rankedHits.length} results above ${SCORE_THRESHOLD.toFixed(2)}, retrying with ${FALLBACK_THRESHOLD.toFixed(2)}`);
+          console.error(`[qdrant] auto_retrieve: fallback: only ${rankedHits.length} results above ${SCORE_THRESHOLD.toFixed(2)}, retrying with ${FALLBACK_THRESHOLD.toFixed(2)}`);
           rankedHits = rescuedHits.filter(hit => hit.score >= FALLBACK_THRESHOLD);
-          console.log(`[qdrant] auto_retrieve: after fallback (${FALLBACK_THRESHOLD.toFixed(2)}): ${rankedHits.length} results`);
+          console.error(`[qdrant] auto_retrieve: after fallback (${FALLBACK_THRESHOLD.toFixed(2)}): ${rankedHits.length} results`);
         }
 
         rankedHits = sortChunksByPosition(rankedHits);
@@ -435,7 +473,7 @@ function createMcpServer() {
         }
 
         const elapsed = Date.now() - t0;
-        console.log(`[qdrant] auto_retrieve: chunks=${totalResults} (threshold=${SCORE_THRESHOLD.toFixed(2)} → ${rankedHits.length} above, +${contextDocs.length} project context docs), in ${elapsed}ms`);
+        console.error(`[qdrant] auto_retrieve: chunks=${totalResults} (threshold=${SCORE_THRESHOLD.toFixed(2)} → ${rankedHits.length} above, +${contextDocs.length} project context docs), in ${elapsed}ms`);
 
         const projectId = CONFIG.projectRoot.split(/[/\\]/).pop();
 
@@ -536,7 +574,7 @@ function createMcpServer() {
         const { results: formattedContextDocs, trimmedInfo: docTrimmed, totalTokens: docTokens } = formatResultsForOutput(contextDocsSection, { maxTokens: 2000 });
 
         const totalTokensAll = codeTokens + docTokens;
-        console.log(`[retrieval] ${formattedCodeResults.length} code results + ${formattedContextDocs.length} context docs, ~${totalTokensAll} estimated tokens`);
+        console.error(`[retrieval] ${formattedCodeResults.length} code results + ${formattedContextDocs.length} context docs, ~${totalTokensAll} estimated tokens`);
 
         // Build structured response with clear sections
         const results = [
@@ -587,15 +625,17 @@ function createMcpServer() {
         };
 
         queryCache.set(cacheKey, cachePayload);
-        if (process.env.GSD_QDRANT_VERBOSE === '1') console.log(`[cache] stored: ${cacheKey} (${cachePayload.totalResults} results: ${formattedCodeResults.length} code + ${formattedContextDocs.length} context)`);
+        if (process.env.GSD_QDRANT_VERBOSE === '1') console.error(`[cache] stored: ${cacheKey} (${cachePayload.totalResults} results: ${formattedCodeResults.length} code + ${formattedContextDocs.length} context)`);
 
-        // Lazy delta-sync trigger: fire-and-forget AFTER the response is built so
-        // retrieval latency stays unchanged. syncIfStale guards both conditions
-        // (no in-flight sync AND real file changes), so a sequential burst of calls
-        // triggers at most ONE sync. Errors are logged to stderr, never stdout.
-        sync.syncIfStale({ silent: true }).catch((err) => {
-          console.error(`[qdrant] lazy sync skipped: ${err && err.message ? err.message : String(err)}`);
-        });
+        // S03: debounce the isolated sync trigger (M005/S01, D048/MEM155 lineage).
+        // Fire-and-forget AFTER the response is built so retrieval latency stays
+        // unchanged: noteRetrieval() only (re)arms an unref'd timer — no await.
+        // During a burst, ZERO sync children spawn; at most one fires after the
+        // idle window (GSD_QDRANT_SYNC_DEBOUNCE_MS). The child still runs detached
+        // (same cross-process lock, own wall-clock ceiling) and triggerIsolatedSync
+        // self-guards (no in-flight sync AND real file changes); every degradation
+        // lands on stderr only, never on this stdio session.
+        syncScheduler.noteRetrieval();
 
         return {
           content: [
@@ -629,13 +669,8 @@ function createMcpServer() {
     {},
     async () => {
       try {
-        const sync = new GSDKnowledgeSync({
-          QDRANT_URL: CONFIG.qdrantUrl,
-          COLLECTION_NAME: CONFIG.collectionName,
-          QDRANT_QUANTIZATION: CONFIG.quantization,
-          QDRANT_TURBO_BITS: CONFIG.turboBits,
-        });
-        await sync.init();
+        // S03: shared process-level singleton — no per-call init()
+        const sync = await getShared();
 
         const scrollResult = await sync.client.scroll(CONFIG.collectionName, {
           limit: 1000,

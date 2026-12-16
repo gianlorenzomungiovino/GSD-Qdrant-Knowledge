@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.4.1
+
+**Patch release: retrieval-latency and serving-stability fixes — lazy sync is now fully delegated to an isolated child process, the MCP serving hot path no longer builds the embedding pipeline per call, and a killed sync child can no longer harm the MCP session.**
+
+### Changed — Lazy sync delegated to an isolated detached child process
+
+- **`auto_retrieve` no longer runs sync in-process**: the serving process spawns a detached child process (`src/gsd-qdrant-sync-child.js`) that performs the full sync (embedding + Qdrant writes) outside the serving event loop, so retrieval latency is unaffected by indexing work.
+- **Cross-process lock**: a pid-based lock file (`.gsd/.qdrant-sync.lock`) serializes sync across processes — a second sync trigger (or a second serving instance) sees the live lock and stays a no-op; a lock whose pid is dead is treated as released, so a crashed worker never blocks the next sync.
+- **Bounded sync**: the child works in bounded batches (`GSD_QDRANT_SYNC_BATCH_SIZE`), honours the budget cap by deferring the remaining work to a later trigger, and guards its own RSS (deferral when the memory ceiling is reached) — indexing work can no longer grow unbounded inside the session.
+- **Debounced trigger**: sync triggers are debounced (`GSD_QDRANT_SYNC_DEBOUNCE_MS`), so a burst of retrievals fires at most one sync after the quiet window instead of a sync storm.
+
+### Changed — Serving hot path
+
+- **ONNX pipeline singleton**: the embedding pipeline is loaded once per serving process and shared across queries — no per-call pipeline construction on the retrieval hot path.
+- **stdout is strictly JSON-RPC**: the MCP stdio transport owns stdout and carries only protocol frames; all logs and progress markers go to stderr (gated by `GSD_QDRANT_VERBOSE`), so any client parser sees clean framing.
+- **Crash resilience**: if the sync child is killed mid-flight (e.g. SIGKILL), the MCP session stays alive, the stale lock is treated as released (its pid is dead), and the next retrieval spawns a fresh child that completes the sync.
+
+### Notes
+
+- No change to the Qdrant client or query behaviour: this release runs against Qdrant 1.20 exactly as the previous release did; retrieval budgets, chunking and scoring are unchanged.
+
 ## 2.4.0
 
 **Major release: Qdrant 1.20 support, multi-collection targeting, markdown chunking, true-boundary chunking with chunk-adjacency retrieval, server-side BM25 re-score, CLI improvements, and instruction target moved to root `AGENTS.md`**
