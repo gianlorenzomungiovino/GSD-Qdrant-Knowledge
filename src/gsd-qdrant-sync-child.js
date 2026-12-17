@@ -20,10 +20,16 @@
 // Redirect it to stderr here so this entry point NEVER writes to stdout.
 console.log = (...args) => process.stderr.write(args.join(' ') + '\n');
 
+// Resource control: a detached background sync caps ONNX inference threads by
+// default (knob: GSD_QDRANT_ONNX_THREADS) — it must never saturate every core.
+if (!process.env.GSD_QDRANT_ONNX_THREADS) process.env.GSD_QDRANT_ONNX_THREADS = '2';
+
 const { GSDKnowledgeSync } = require('./gsd-qdrant-template.js');
 
 (async () => {
-  const sync = new GSDKnowledgeSync({});
+  // boundedSync: the files-per-sync cap (D049) is EXCLUSIVE to this isolated child —
+  // the classic CLI sync path stays unbounded (v2.4.0 behaviour).
+  const sync = new GSDKnowledgeSync({ boundedSync: true });
 
   // RSS guard (M005/S02, D049 report §7 #5): a sync that STARTS with RSS already
   // high is skipped gracefully instead of walking into an OOM. The skip is NOT a
@@ -37,17 +43,14 @@ const { GSDKnowledgeSync } = require('./gsd-qdrant-template.js');
     process.exit(0);
   }
 
-  // Cross-process guard: if another (still-live) sync holds the lock, exit cleanly
-  // WITHOUT syncing and WITHOUT touching someone else's lock.
-  if (await sync.isSyncLockHeld()) {
+  // Atomic cross-process acquire: FALSE = a live holder exists → exit cleanly
+  // WITHOUT syncing and WITHOUT touching someone else's lock (burst guard).
+  // Stale locks (dead pid) are reclaimed by the atomic acquire itself.
+  const acquired = await sync.acquireSyncLock();
+  if (!acquired) {
     process.stderr.write('[sync-child] sync lock held by a live process — skipping (burst guard)\n');
     process.exit(0);
   }
-
-  // Take the lock BEFORE any network work: init() (ensureCollection) and
-  // syncToGsdMemory() are the failure points, and the lock MUST be released even
-  // when they throw (Done-when: lock removed on error, release also in finally).
-  await sync.acquireSyncLock();
 
   // Peak-RSS sampler (M005/S02, D049): lightweight 500ms interval around
   // init()+syncToGsdMemory(). Always cleared in finally — an uncleared handle

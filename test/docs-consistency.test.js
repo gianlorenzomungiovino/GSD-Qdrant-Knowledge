@@ -145,20 +145,27 @@ nodeTest.test('SETUP notes disposable gsd_test_ test collections', (t) => {
 
 // ---------------------------------------------------------------------------
 // --- describe('diagram-connected');
-nodeTest.test('ASCII diagram never ends on a dangling arrow', (t) => {
-  const diagram = extractTopDiagramBlock(README);
-  assert.ok(diagram.length > 0, 'README must contain the box-art diagram near the top');
+nodeTest.test('README flow banner is present near the top and consistent with the banner assets', (t) => {
+  const banner = README.match(/!\[[^\]]*\]\(docs\/social-banner\.png\)/);
+  assert.ok(banner, 'README must embed the social flow banner (docs/social-banner.png)');
+  assert.ok(banner.index < 1500, 'the banner must appear near the top of the README');
 
-  const lastArrow = findLastIndex(diagram, (line) => /▼/.test(line));
-  assert.ok(lastArrow >= 0, 'diagram contains flow arrows');
-  // whatever follows the final arrow must open another box...
-  const after = diagram.slice(lastArrow + 1);
-  const boxOpen = after.find((line) => /┌/.test(line));
-  assert.ok(boxOpen !== undefined && after.indexOf(boxOpen) <= 2,
-    'a ▼ must be followed (within 2 lines) by another boxed node');
-  // ...and that box must contain an agent/context node (case-insensitive).
-  assert.match(after.join('\n'), /agent|context/i,
-    'the final node of the diagram must be the agent-context results block');
+  // the referenced asset must exist on disk, or the README renders a broken image
+  assert.ok(fs.existsSync(path.join(process.cwd(), 'docs/social-banner.png')),
+    'docs/social-banner.png must exist on disk');
+  assert.ok(fs.existsSync(path.join(process.cwd(), 'docs/social-banner.svg')),
+    'docs/social-banner.svg must exist on disk (source of truth for the banner flow)');
+
+  // anti-drift: the alt text must describe the same pipeline stages as before
+  assert.match(banner[0], /sources/i, 'banner alt text must name the sources stage');
+  assert.match(banner[0], /Qdrant collection/i, 'banner alt text must name the Qdrant collection stage');
+  assert.match(banner[0], /agent context/i, 'banner alt text must name the agent-context stage');
+
+  // anti-drift: the banner artwork itself must still depict the flow stages
+  const svgText = readRepo('docs/social-banner.svg').replace(/<[^>]+>/g, ' ');
+  assert.match(svgText, /Qdrant/i, 'the banner SVG must still depict the Qdrant stage');
+  assert.match(svgText, /delta-sync/i, 'the banner SVG must still depict the sync stage');
+  assert.match(svgText, /agent/i, 'the banner SVG must still depict the agent-context stage');
 });
 
 // ---------------------------------------------------------------------------
@@ -253,18 +260,6 @@ function currentStaleBehaviorClaims(text) {
 function searchPipelineSectionIndex(text) {
   const m = text.match(/^#+.*retrieval pipeline.*$/im);
   return m ? m.index : -1;
-}
-
-function extractTopDiagramBlock(text) {
-  // the fenced code block nearest the top that contains box-art
-  const blocks = [...text.matchAll(/```[^\n]*\r?\n([\s\S]*?)```/g)].map((m) => m[1].split(/\r?\n/));
-  const diagram = blocks.find((lines) => lines.some((l) => /┌/.test(l)) && lines.some((l) => /▼/.test(l)));
-  return diagram ?? [];
-}
-
-function findLastIndex(arr, pred) {
-  for (let i = arr.length - 1; i >= 0; i--) if (pred(arr[i])) return i;
-  return -1;
 }
 
 function lineIndexOf(text, pattern) {

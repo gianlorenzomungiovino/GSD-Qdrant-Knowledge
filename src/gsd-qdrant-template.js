@@ -112,6 +112,13 @@ const EXCLUDED_DIRS = new Set([
   '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', '.eggs', 'develop-eggs', 'downloads',
   'elm-stuff',
 ]);
+// GSD-derivative directory rule: a directory whose name contains '.gsd' but is
+// NOT exactly '.gsd' (e.g. '.gsd-backups', '.gsd-archives', 'foo.gsd') is a
+// backup/derivative artifact with no cross-project value. The canonical '.gsd'
+// is not matched here — it stays in EXCLUDED_DIRS for the generic walks and is
+// indexed separately by walkGsd()'s whitelist. Pattern-based exclusion prunes
+// future '.gsd-*' variants without hardcoding each one.
+function isGsdVariantDir(name) { return name.includes('.gsd') && name !== '.gsd'; }
 const CODE_EXTENSIONS = new Set([
   '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.py', '.rb', '.php', '.go', '.rs', '.java', '.kt', '.scala', '.cs', '.html', '.css', '.scss', '.sass', '.less', '.sql', '.sh', '.bash', '.zsh', '.ps1', '.vue', '.svelte', '.astro'
 ]);
@@ -185,6 +192,44 @@ function stripToolMarkerBlocks(content) {
   return content.replace(/<!-- ([a-z][a-z0-9-]*):start -->[\s\S]*?<!-- \1:end -->/g, '').trim();
 }
 
+/**
+ * Universal ONNX inference thread cap — model-agnostic resource control.
+ *
+ * @xenova/transformers v2 hardcodes the ONNX session options, so the library
+ * exposes no thread knob. But EVERY embedding session in a Node process is
+ * created through onnxruntime-node's InferenceSession.create — patching that
+ * static factory once per process injects intraOpNumThreads/interOpNumThreads
+ * into every model the process loads (the cap follows the runtime, not the
+ * model — it holds for bge-m3, any future embedding model, any batch size).
+ * Idempotent, never throws: a cap that cannot be applied (missing native
+ * runtime, already patched) degrades to a no-op.
+ *
+ * @param {number} threads intra-op threads to enforce (>= 1)
+ * @param {object} [ortModule] test seam — defaults to require('onnxruntime-node')
+ * @returns {boolean} true when the cap was newly applied
+ */
+function capOnnxThreads(threads, ortModule) {
+  const n = Math.floor(Number(threads));
+  if (!Number.isFinite(n) || n < 1) return false;
+  let ort = ortModule;
+  if (!ort) {
+    try { ort = require('onnxruntime-node'); } catch (_) { return false; }
+  }
+  const IS = ort && ort.InferenceSession;
+  if (!IS || typeof IS.create !== 'function' || IS.create.__gsdCapped === true) return false;
+  const origCreate = IS.create;
+  function cappedCreate(buffer, options) {
+    return origCreate.call(this, buffer, Object.assign({}, options, {
+      intraOpNumThreads: n,
+      interOpNumThreads: 1,
+    }));
+  }
+  cappedCreate.__gsdCapped = true;
+  cappedCreate.__gsdThreads = n;
+  IS.create = cappedCreate;
+  return true;
+}
+
 class GSDKnowledgeSync {
   constructor(options = {}) {
     // CLI flags override process.env (which overrides defaults)
@@ -205,20 +250,33 @@ class GSDKnowledgeSync {
     }
     this.projectName = basename(PROJECT_ROOT);
     this.collectionName = cfg.COLLECTION_NAME;
-    // Architecture-fixed values — not configurable
-    this.vectorName = 'bge-m3-1024';
-    this.embeddingDimensions = 1024;
-    this.embeddingModel = 'Xenova/bge-m3';
+    // Embedding model configuration — env-overridable, bge-m3-1024 defaults.
+    // install-model.js reads EMBEDDING_MODEL too; keeping both on the same env var
+    // avoids a download/use mismatch. Defaults preserve the historical behaviour;
+    // a future model swap is a configuration change, not a code edit.
+    this.embeddingModel = process.env.EMBEDDING_MODEL || 'Xenova/bge-m3';
+    this.embeddingDimensions = parseInt(process.env.EMBEDDING_DIMENSIONS, 10) || 1024;
+    this.vectorName = process.env.VECTOR_NAME || 'bge-m3-1024';
 
     // TurboQuant configuration (Qdrant 1.18+)
     this.quantizationEnabled = cfg.QDRANT_QUANTIZATION !== 'none';
     this.turboBits = cfg.QDRANT_TURBO_BITS;
     this.turboAlwaysRam = process.env.QDRANT_TURBO_ALWAYS_RAM !== 'false'; // default: true
     this.pipeline = null;
+    // Bounded-sync mode (M005/S02, D049): OPT-IN. The files-per-sync cap and
+    // deferral apply ONLY to the isolated lazy-sync child (src/gsd-qdrant-sync-child.js,
+    // spawned by the MCP auto_retrieve path). The classic CLI sync (setup/sync and the
+    // CLI context lazy trigger) keeps the unbounded v2.4.0 behaviour: index everything.
+    this.boundedSync = options.boundedSync === true;
     // Isolated-sync delegation guard (M005/S01): true while a detached sync child
     // has been spawned but has not closed yet. Set SYNCHRONOUSLY before the spawn
     // so a burst cannot double-spawn in the window before the child writes the lock.
     this._syncDelegatePending = false;
+    // Crash-recovery flag: true when the last background sync child was killed by
+    // a signal (SIGKILL/OOM/etc.). While set, the background-sync cooldown must
+    // NOT suppress the next trigger — respawn after a crash is recovery, not
+    // busy-session spam. Reset on the next successful spawn.
+    this._syncChildCrashed = false;
   }
 
   /**
@@ -307,6 +365,11 @@ class GSDKnowledgeSync {
       // Use the same cache directory as install-model.js (postinstall) so the
       // model downloaded during npm install is reused — avoids re-downloading.
       env.cacheDir = join(process.env.HOME || process.env.USERPROFILE || '.', '.cache', 'huggingface', 'hub');
+      // Universal thread cap (resource control): when GSD_QDRANT_ONNX_THREADS is
+      // set (sync paths default it to 2), ONNX inference is capped for EVERY model
+      // this process loads — embedding can no longer saturate all cores.
+      const onnxThreads = parseInt(process.env.GSD_QDRANT_ONNX_THREADS, 10);
+      if (Number.isFinite(onnxThreads) && onnxThreads >= 1) capOnnxThreads(onnxThreads);
       this.pipeline = await pipeline('feature-extraction', this.embeddingModel);
       // Prime the model: the very first forward pass on a cold Xenova/ONNX bge-m3
       // can return a zero/garbage vector, which makes the first `context` search
@@ -783,14 +846,15 @@ class GSDKnowledgeSync {
   async syncIfStale(options = {}) {
     // Guard 1: no sync in flight. Set the in-process flag synchronously BEFORE
     // any await so concurrent calls cannot both pass the probe and start two syncs
-    // (single-threaded JS). A live cross-process lock is checked next.
+    // (single-threaded JS). The atomic cross-process acquire below is the real
+    // contention gate (FALSE = a live holder exists → do NOT start a second sync).
     if (this._syncInProgress) return false;
     this._syncInProgress = true;
-    if (await this.isSyncLockHeld()) {
+    const acquired = await this.acquireSyncLock();
+    if (!acquired) {
       this._syncInProgress = false;
       return false;
     }
-    await this.acquireSyncLock();
     try {
       // Guard 2: files really changed since the last sync. Both guards must hold
       // for the sync to proceed; if either fails it is a no-op.
@@ -818,6 +882,22 @@ class GSDKnowledgeSync {
       if (this._syncDelegatePending === true) return false;
       // Guard 1b: no in-flight sync (in-process flag OR live cross-process lock).
       if (await this.isSyncInFlight()) return false;
+      // Resource control: background-sync cooldown — repeated triggers from busy
+      // sessions must not spawn a fresh model-load + sync child every idle window.
+      // Crash-recovery exception: if the last background child was killed by a
+      // signal, or died mid-flight leaving a stale lock (dead pid), the next
+      // trigger MUST respawn — recovery, not busy-session spam.
+      if (await this.isBackgroundSyncInCooldown()) {
+        const crashRecovery = this._syncChildCrashed === true || await this.isStaleSyncLock();
+        if (!crashRecovery) {
+          if (process.env.GSD_QDRANT_VERBOSE === '1') {
+            console.error('[qdrant] isolated sync skipped: background-sync cooldown active');
+          }
+          return false;
+        }
+        console.error('[qdrant] background-sync cooldown bypassed: last sync child crashed (respawn = recovery)');
+        this._syncChildCrashed = false;
+      }
       // Set the pending flag BEFORE the guard-2 awaits and the spawn: it closes the
       // window in which a burst could double-spawn before the child writes its lock.
       this._syncDelegatePending = true;
@@ -830,8 +910,11 @@ class GSDKnowledgeSync {
         return false;
       }
       // Truthful return: the spawner reports whether a child was ACTUALLY spawned
-      // (it never throws — a spawn failure logs to stderr and returns false).
-      return this._spawnSyncChildProcess();
+      // (it never throws — a spawn failure logs to stderr and returns false). A
+      // successful spawn starts the background-sync cooldown window.
+      const spawned = this._spawnSyncChildProcess();
+      if (spawned) await this.markBackgroundSync();
+      return spawned;
     } catch (err) {
       // Never-throw: degrade to stderr, never propagate to the retrieval caller.
       this._syncDelegatePending = false;
@@ -870,13 +953,78 @@ class GSDKnowledgeSync {
       }
     };
     child.on('error', clearPending);
-    child.on('close', () => clearPending());
+    child.on('close', (_code, signal) => {
+      clearPending();
+      // Killed by a signal (SIGKILL/OOM-killer/etc.) = crash: exempt the next
+      // trigger from the cooldown via the crash-recovery exception above.
+      if (signal) this._syncChildCrashed = true;
+    });
     child.unref();
+    this._syncChildCrashed = false; // fresh child: previous crash state cleared
     return true;
   }
 
   _syncLockPath() { return join(PROJECT_ROOT, '.gsd', '.qdrant-sync.lock'); }
   _syncStatePath() { return STATE_FILE; }
+  _bgSyncCooldownPath() { return join(PROJECT_ROOT, '.gsd', '.qdrant-bg-sync.json'); }
+
+  // ─── Resource control: background-sync cooldown ────────────────────────
+
+  /**
+   * Minimum gap between BACKGROUND (lazy) syncs: GSD_QDRANT_SYNC_COOLDOWN_MS,
+   * default 300000 (5 min), NaN-guarded, floor 0 (0 = disabled). Explicit CLI
+   * sync/setup NEVER consult the cooldown — only automatic triggers
+   * (triggerIsolatedSync / the CLI context lazy trigger) do.
+   */
+  getSyncCooldownMs() {
+    const n = parseInt(process.env.GSD_QDRANT_SYNC_COOLDOWN_MS, 10);
+    if (!Number.isFinite(n)) return 300000;
+    return Math.max(0, n);
+  }
+
+  /** True when a background sync was marked within the cooldown window. Never throws. */
+  async isBackgroundSyncInCooldown() {
+    const cooldownMs = this.getSyncCooldownMs();
+    if (cooldownMs === 0) return false;
+    try {
+      const raw = await fs.readFile(this._bgSyncCooldownPath(), 'utf8');
+      const parsed = JSON.parse(raw);
+      const at = parsed && parsed.at;
+      return typeof at === 'number' && (Date.now() - at) < cooldownMs;
+    } catch (_) {
+      return false; // no marker / unreadable / malformed → no cooldown
+    }
+  }
+
+  /** Record that a background sync was just triggered. Best-effort, never throws. */
+  async markBackgroundSync() {
+    try {
+      await fs.mkdir(dirname(this._bgSyncCooldownPath()), { recursive: true });
+      await fs.writeFile(this._bgSyncCooldownPath(), JSON.stringify({ at: Date.now() }), 'utf8');
+    } catch (_) { /* best effort */ }
+  }
+
+  // Crash signature: the sync lock file EXISTS but its pid is dead — a previous
+  // child died mid-flight (SIGKILL/OOM never runs the child's finally, so the
+  // lock lingers). Cross-process safe: any process (MCP serving, CLI lazy
+  // trigger) can detect it without in-memory state. Complements the in-process
+  // _syncChildCrashed signal flag, which only the serving process can see.
+  async isStaleSyncLock() {
+    let raw;
+    try {
+      raw = await fs.readFile(this._syncLockPath(), 'utf8');
+    } catch (_) {
+      return false; // no lock file → no crash evidence
+    }
+    const pid = Number(raw.trim());
+    if (!Number.isFinite(pid)) return false; // malformed lock → no crash evidence
+    try {
+      process.kill(pid, 0);
+      return false; // pid alive → lock legitimately held, not stale
+    } catch (_) {
+      return true; // dead pid lingering in the lock → previous child crashed
+    }
+  }
 
   // True if a sync lock is held by a still-live process (cross-process guard).
   async isSyncLockHeld() {
@@ -896,8 +1044,43 @@ class GSDKnowledgeSync {
     return this._syncInProgress === true || (await this.isSyncLockHeld());
   }
 
+  /**
+   * Atomic cross-process sync acquire (resource control). Returns TRUE when this
+   * process HOLDS the lock after the call; FALSE when a LIVE holder was found and
+   * the sync must NOT start. The 'wx' exclusive-create closes the old overwrite
+   * window where two processes could both "hold" the lock and run concurrent
+   * all-core ONNX syncs — the CPU pile-up. Stale locks (dead/garbage pid) are
+   * reclaimed and the create retried once.
+   */
   async acquireSyncLock() {
-    await fs.writeFile(this._syncLockPath(), String(process.pid));
+    await fs.mkdir(dirname(this._syncLockPath()), { recursive: true });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await fs.writeFile(this._syncLockPath(), String(process.pid), { flag: 'wx' });
+        return true;
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+        // Lock file exists: reclaim it ONLY when the holder is dead/garbage.
+        let holderAlive = true;
+        try {
+          const raw = await fs.readFile(this._syncLockPath(), 'utf8');
+          const pid = Number(raw.trim());
+          if (!Number.isFinite(pid) || pid <= 0) {
+            holderAlive = false; // garbage lock → stale
+          } else {
+            try { process.kill(pid, 0); } catch (_) { holderAlive = false; } // dead pid → stale
+          }
+        } catch (_) {
+          holderAlive = false; // unreadable → stale
+        }
+        if (!holderAlive) {
+          try { await fs.unlink(this._syncLockPath()); } catch (_) { /* raced: someone else reclaimed */ }
+          continue; // retry the exclusive create once
+        }
+        return false; // live holder — the caller must NOT sync
+      }
+    }
+    return false;
   }
 
   async releaseSyncLock() {
@@ -1155,7 +1338,7 @@ class GSDKnowledgeSync {
     const files = [];
     for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
-        if (EXCLUDED_DIRS.has(entry.name)) continue;
+        if (EXCLUDED_DIRS.has(entry.name) || isGsdVariantDir(entry.name)) continue;
         files.push(...await this.walkProjectDocs(join(dir, entry.name)));
       } else if (entry.isFile() && entry.name.endsWith('.md')) {
         if (isExcludedFileName(entry.name)) continue;
@@ -1170,7 +1353,7 @@ class GSDKnowledgeSync {
     for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
       const fullPath = join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (EXCLUDED_DIRS.has(entry.name)) continue;
+        if (EXCLUDED_DIRS.has(entry.name) || isGsdVariantDir(entry.name)) continue;
         files.push(...await this.walkProjectCode(fullPath));
         continue;
       }
@@ -1693,8 +1876,17 @@ class GSDKnowledgeSync {
 
   /** D049: embedding batch size for bounded sync (GSD_QDRANT_SYNC_BATCH_SIZE, default 8, min 1; NaN-guarded). */
   getSyncBatchSize() { const n = parseInt(process.env.GSD_QDRANT_SYNC_BATCH_SIZE, 10); return Number.isFinite(n) && n >= 1 ? n : 8; }
-  /** D049: files-per-sync cap (GSD_QDRANT_SYNC_FILE_CAP, default 50, min 1; NaN-guarded). */
-  getSyncFileCap() { const n = parseInt(process.env.GSD_QDRANT_SYNC_FILE_CAP, 10); return Number.isFinite(n) && n >= 1 ? n : 50; }
+  /**
+   * D049: files-per-sync cap. An explicit GSD_QDRANT_SYNC_FILE_CAP (min 1, NaN-guarded)
+   * always wins. Otherwise the DEFAULT cap (50) applies ONLY in bounded mode (the
+   * isolated lazy-sync child); the classic CLI path is unbounded (Infinity — v2.4.0
+   * behaviour: a CLI sync must index every changed file in one run).
+   */
+  getSyncFileCap() {
+    const n = parseInt(process.env.GSD_QDRANT_SYNC_FILE_CAP, 10);
+    if (Number.isFinite(n) && n >= 1) return n;
+    return this.boundedSync === true ? 50 : Infinity;
+  }
 
   /**
    * D049: RSS guard budget in BYTES (GSD_QDRANT_SYNC_RSS_MAX_MB, default 2048,
@@ -1833,4 +2025,4 @@ function setupShutdownHandler() {
   process.on('SIGTERM', shutdown);
 }
 
-module.exports = { GSDKnowledgeSync, setupShutdownHandler, isExcludedFileName, turboCompressionRatio };
+module.exports = { GSDKnowledgeSync, setupShutdownHandler, isExcludedFileName, turboCompressionRatio, capOnnxThreads, isGsdVariantDir };

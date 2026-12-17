@@ -39,8 +39,10 @@ function makeStub({ dir, lastSync = null, indexedPaths = [], walkFiles = [], doc
   const fake = Object.create(GSDKnowledgeSync.prototype);
   fake.spawns = [];
   fake._syncDelegatePending = false;
-  // Route the cross-process lock into the temp project, never the repo .gsd.
+  // Route the cross-process lock AND the background-sync cooldown marker into the
+  // temp project, never the repo .gsd.
   fake._syncLockPath = () => path.join(dir, '.qdrant-sync.lock');
+  fake._bgSyncCooldownPath = () => path.join(dir, '.qdrant-bg-sync.json');
   fake.loadSyncState = async () => {
     const state = { lastSync };
     for (const p of indexedPaths) state[`indexed_code\x01${p}`] = { path: p };
@@ -243,10 +245,19 @@ test('(d) burst: first trigger spawns + writes lock, later triggers skip until c
   assert.strictEqual(fake.spawns.length, 1);
 
   // Child closes → pending cleared → the next real delta may delegate again.
-  fake._syncDelegatePending = false;
-  const after = await fake.triggerIsolatedSync();
-  assert.strictEqual(after, true);
-  assert.strictEqual(fake.spawns.length, 2);
+  // Cooldown is disabled HERE: this test pins the burst/pending mechanics; the
+  // background-sync cooldown has its own contract in sync-resource-control-contract.test.js.
+  const savedCooldown = process.env.GSD_QDRANT_SYNC_COOLDOWN_MS;
+  process.env.GSD_QDRANT_SYNC_COOLDOWN_MS = '0';
+  try {
+    fake._syncDelegatePending = false;
+    const after = await fake.triggerIsolatedSync();
+    assert.strictEqual(after, true);
+    assert.strictEqual(fake.spawns.length, 2);
+  } finally {
+    if (savedCooldown === undefined) delete process.env.GSD_QDRANT_SYNC_COOLDOWN_MS;
+    else process.env.GSD_QDRANT_SYNC_COOLDOWN_MS = savedCooldown;
+  }
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

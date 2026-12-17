@@ -212,9 +212,13 @@ async function mcpAutoRetrieve(taskText, collection, hookPath, callTimeoutMs) {
   return { payload, stderr: call.stderr };
 }
 
-function runCliContext(queryText, collection, url, extraRequireArgs) {
-  const argv = extraRequireArgs ? [...extraRequireArgs, CLI_ENTRY, 'context', queryText, '--collection', collection, '--qdrant-url', url]
-    : [CLI_ENTRY, 'context', queryText, '--collection', collection, '--qdrant-url', url];
+function runCliContext(queryText, collection, url, extraRequireArgs, project) {
+  // --project <fixture>: keeps the CLI lazy-sync trigger scoped to the fixture
+  // project (fresh sync-state → no background sync) instead of the inherited cwd.
+  const base = [CLI_ENTRY, 'context', queryText, '--collection', collection, '--qdrant-url', url];
+  if (project) base.push('--project', project);
+  const argv = extraRequireArgs ? [...extraRequireArgs, ...base]
+    : base;
   const r = childProcess.spawnSync('node', argv, {
     env: Object.assign(Object.assign({}, process.env), { GSD_QDRANT_VERBOSE: '1' }),
     timeout: 600000,
@@ -236,10 +240,10 @@ function runCliContext(queryText, collection, url, extraRequireArgs) {
 // to exhaustion, and a cold-embedding run whose dense found set stayed empty (bm25Rescore
 // returns skipped:false without logging) then failed the skip assertion — the flake this
 // fixes. The caller still asserts on the returned result, so a missing signal fails loudly.
-function runCliContextUntilMarker(queryText, collection, url, extraRequireArgs, marker, maxAttempts = 3) {
+function runCliContextUntilMarker(queryText, collection, url, extraRequireArgs, marker, project, maxAttempts = 3) {
   let last = null;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const res = runCliContext(queryText, collection, url, extraRequireArgs);
+    const res = runCliContext(queryText, collection, url, extraRequireArgs, project);
     last = res;
     if (res.stdout.includes(marker) || res.stderr.includes(marker)) return res;
   }
@@ -405,7 +409,7 @@ nodeTest.test('integration: live sync + CLI context + MCP auto_retrieve particip
     assert.ok(noidxHelper.reason && noidxHelper.reason.length > 0, 'degraded helper must surface a reason');
 
     // --- Step C: CLI context on the INDEXED collection (success silent, no skip) ---
-    const cliIdx = runCliContextUntilMarker(NEEDLE, COLLECTION, url, null, 'M987-CONTEXT');
+    const cliIdx = runCliContextUntilMarker(NEEDLE, COLLECTION, url, null, 'M987-CONTEXT', tmp);
     assert.ok(/[^\n]*(│|\|)/.test(cliIdx.stdout), 'indexed CLI context must still print the results table');
     // Linked-docs path through the CLI entry point (R003-through-entry): the related-docs
     // footer surfaces the correlated fixture doc (same contract as chunk-adjacency).
@@ -421,7 +425,7 @@ nodeTest.test('integration: live sync + CLI context + MCP auto_retrieve particip
     // anything (no candidates to re-score). Warm the call the same way as Step C so the
     // observable skip signal is deterministic — bounded retries, the assertion still fails
     // loudly if the skip never appears.
-    const cliNoidx = runCliContextUntilMarker(NEEDLE, COLLECTION_NOIDX, url, ['--require', DEGRADE_HOOK], 'bm25 re-score skipped:');
+    const cliNoidx = runCliContextUntilMarker(NEEDLE, COLLECTION_NOIDX, url, ['--require', DEGRADE_HOOK], 'bm25 re-score skipped:', tmp);
     assert.ok(/[^\n]*(│|\|)/.test(cliNoidx.stdout), 'degraded CLI context must still produce output (never fatal)');
     assert.ok(skippedLine(cliNoidx.stderr), 'degraded CLI context must log "[qdrant] bm25 re-score skipped: <reason"');
     assert.ok(!reScoredLine(cliNoidx.stderr), 'degraded CLI context must NOT report a successful re-score');

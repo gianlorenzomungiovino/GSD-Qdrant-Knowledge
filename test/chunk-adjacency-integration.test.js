@@ -162,13 +162,15 @@ function firstMatchesOf(regex, text) {
 // context can score every fixture chunk below the 0.70 found-threshold, so the content
 // section is empty. Repeat the context call a bounded number of times until the expected
 // marker appears; the caller's assertions still fail loudly when it never does.
-function runCliContextUntil(queryText, markerRe, maxAttempts = 3) {
+function runCliContextUntil(queryText, markerRe, project, maxAttempts = 3) {
   const url = reachableUrl();
   let last = null;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const r = childProcess.spawnSync(
       'node',
-      [CLI_ENTRY, 'context', queryText, '--collection', COLLECTION, '--qdrant-url', url, '--show-content'],
+      // --project <fixture>: keeps the CLI lazy-sync trigger scoped to the fixture
+      // project (fresh sync-state → no background sync) instead of the inherited cwd.
+      [CLI_ENTRY, 'context', queryText, '--collection', COLLECTION, '--qdrant-url', url, '--show-content', '--project', project],
       { env: Object.assign(Object.assign({}, process.env), { GSD_QDRANT_VERBOSE: '1' }), timeout: 600000 },
     );
     if (r.error) assert.fail(`CLI context spawn failed: ${r.error.code}: ${r.error.message}`);
@@ -459,7 +461,7 @@ nodeTest.test('integration: live sync + CLI context + MCP auto_retrieve expand i
     };
 
     // --- Step B: real CLI context command, verbose expansion logging ---------
-    const cliRunRes = runCliContextUntil(NEEDLE_BIG, /^###\s+\S+ \[chunk \d+\/\d+\]/m);
+    const cliRunRes = runCliContextUntil(NEEDLE_BIG, /^###\s+\S+ \[chunk \d+\/\d+\]/m, tmp);
     const out = cliRunRes.stdout;
     const err = cliRunRes.stderr;
 
@@ -630,7 +632,7 @@ nodeTest.test('integration: live sync + CLI context + MCP auto_retrieve expand i
     assert.ok(contentChars / 4 <= 4400, `code section estimate ${contentChars / 4} must fit within 4000 (+slack 400)`);
 
     // --- Step D: budget negative case, found-precedence (D015) --------------
-    const cliDeepRes = runCliContextUntil(NEEDLE_HUGE, /^###\s+\S+ \[chunk \d+\/\d+\]/m);
+    const cliDeepRes = runCliContextUntil(NEEDLE_HUGE, /^###\s+\S+ \[chunk \d+\/\d+\]/m, tmp);
     const out2 = cliDeepRes.stdout;
     const hugeHdrRe = /^### src\/widget\/huge-widget-M987\.js \[chunk (\d+)\/(\d+)\]/;
     const headerLines = String(out2).split('\n').filter((l) => hugeHdrRe.test(l));

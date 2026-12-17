@@ -18,6 +18,13 @@ const TASK = 'feature-extraction';
 (async () => {
   try {
     const mod = require('@xenova/transformers');
+    // Resource control: honor GSD_QDRANT_ONNX_THREADS for the postinstall warmup
+    // as well (model-agnostic cap; no default here — the warmup is a single inference).
+    const onnxThreads = parseInt(process.env.GSD_QDRANT_ONNX_THREADS, 10);
+    if (Number.isFinite(onnxThreads) && onnxThreads >= 1) {
+      const { capOnnxThreads } = require('./gsd-qdrant-template.js');
+      capOnnxThreads(onnxThreads);
+    }
     const home = process.env.HOME || process.env.USERPROFILE || '.';
     // Set cache BEFORE pipeline() — env.cacheDir defaults to node_modules/.cache/
     mod.env.cacheDir = join(home, '.cache', 'huggingface', 'hub');

@@ -87,8 +87,11 @@ function makePipeline(calls) {
   };
 }
 
-function makeFake({ dir, codeFiles = [], docFiles = [], pipeline = null, orphanPoints = null }) {
+function makeFake({ dir, codeFiles = [], docFiles = [], pipeline = null, orphanPoints = null, boundedSync = false }) {
   const fake = Object.create(GSDKnowledgeSync.prototype);
+  // Bounded mode is OPT-IN (isolated sync child only): the default stub mirrors
+  // the classic CLI path, which must keep the unbounded v2.4.0 behaviour.
+  fake.boundedSync = boundedSync === true;
   fake.projectName = 'gsd-bounded-test';
   fake.collectionName = 'gsd_test_s02_contract';
   fake.vectorName = 'bge-m3-1024';
@@ -243,14 +246,67 @@ test('(iii) embedBatch slices into batch-size groups, upsert uses {points:[...]}
   }
 });
 
+test('(v) REGRESSION GUARD: classic CLI sync (default instance, no cap env) indexes ALL files — v2.4.0 behaviour', async () => {
+  // The lazy/bounded machinery (files-per-sync cap, deferral) is EXCLUSIVE to the
+  // isolated sync child. The classic CLI path (setup/sync, and the CLI context
+  // lazy trigger that spawns `cli sync`) must never cap: a 60-file delta with no
+  // GSD_QDRANT_SYNC_FILE_CAP set has to embed all 60 files in one run.
+  const dir = makeTempProject();
+  const files = [];
+  for (let i = 0; i < 60; i++) files.push(writeCodeFile(dir, `big${String(i).padStart(2, '0')}.js`, uniqueCodeContent(`big${i}`)));
+  const orphanId = GSDKnowledgeSync.prototype.makePointId('code', 'gone.js');
+  const fake = makeFake({
+    dir, codeFiles: files, pipeline: makePipeline([]),
+    orphanPoints: [{ id: orphanId, payload: { project_id: 'gsd-bounded-test', source: 'gone.js', type: 'code' } }],
+  });
+  try {
+    await withEnv({ [CAP_ENV]: undefined, [BATCH_ENV]: undefined }, async () => {
+      const { result, captured } = await captureConsoleError(() => fake.syncToGsdMemory());
+      assert.strictEqual(result.updated, 60, 'classic sync embeds ALL changed files — no cap');
+      assert.strictEqual(result.deferred, 0, 'classic sync never defers');
+      assert.strictEqual(captured, '', 'no cap/deferral log on the classic path');
+    });
+    const state = readState(fake);
+    assert.ok(state.lastSync, 'lastSync advances on a complete classic sync');
+    assert.strictEqual(fake.calls.deletes.length, 1, 'orphan cleanup runs on the classic path');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('(vi) bounded mode is opt-in: boundedSync instance keeps the 50-file default cap with no env', async () => {
+  const dir = makeTempProject();
+  const files = [];
+  for (let i = 0; i < 60; i++) files.push(writeCodeFile(dir, `blarge${String(i).padStart(2, '0')}.js`, uniqueCodeContent(`blarge${i}`)));
+  const fake = makeFake({ dir, codeFiles: files, pipeline: makePipeline([]), boundedSync: true });
+  try {
+    await withEnv({ [CAP_ENV]: undefined, [BATCH_ENV]: undefined }, async () => {
+      const { result } = await captureConsoleError(() => fake.syncToGsdMemory());
+      assert.strictEqual(result.updated, 50, 'bounded child caps at the 50-file default');
+      assert.strictEqual(result.deferred, 10, 'bounded child defers the overflow');
+    });
+    const state = readState(fake);
+    assert.strictEqual(state.lastSync, undefined, 'bounded partial sync must NOT advance lastSync');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('(iv) malformed cap/batch env falls back to defaults (NaN guard)', () => {
   const fake = Object.create(GSDKnowledgeSync.prototype);
   return withEnv({ [BATCH_ENV]: 'abc', [CAP_ENV]: '' }, () => {
     assert.strictEqual(fake.getSyncBatchSize(), 8, 'NaN batch env → default 8');
-    assert.strictEqual(fake.getSyncFileCap(), 50, 'empty cap env → default 50');
+    // No boundedSync flag → classic path: NO default cap (Infinity).
+    assert.strictEqual(fake.getSyncFileCap(), Infinity, 'empty cap env, unbounded mode → Infinity');
+    fake.boundedSync = true;
+    assert.strictEqual(fake.getSyncFileCap(), 50, 'empty cap env, bounded mode → default 50');
+    fake.boundedSync = false;
     return withEnv({ [BATCH_ENV]: '0', [CAP_ENV]: '-3' }, () => {
       assert.strictEqual(fake.getSyncBatchSize(), 8, 'batch 0 (below min 1) → default');
-      assert.strictEqual(fake.getSyncFileCap(), 50, 'negative cap → default');
+      assert.strictEqual(fake.getSyncFileCap(), Infinity, 'negative cap, unbounded mode → Infinity');
+      fake.boundedSync = true;
+      assert.strictEqual(fake.getSyncFileCap(), 50, 'negative cap, bounded mode → default 50');
+      fake.boundedSync = false;
       return withEnv({ [BATCH_ENV]: '1', [CAP_ENV]: '1' }, () => {
         assert.strictEqual(fake.getSyncBatchSize(), 1);
         assert.strictEqual(fake.getSyncFileCap(), 1);

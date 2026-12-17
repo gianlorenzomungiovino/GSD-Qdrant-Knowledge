@@ -61,6 +61,7 @@
     "src/pattern-detection.js",
     "src/related-concepts.js",
     "src/related-docs.js",
+    "docs",
     "src/query-cache.js",
     "src/install-model.js",
     "SETUP.md",

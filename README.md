@@ -12,50 +12,14 @@ An agent that reinvents the wheel every time it switches projects? Not anymore. 
 
 ![Flow: sources → per-project Qdrant collection → agent context](docs/social-banner.png)
 
-```
-  ┌──────────────────┐
-  │  .gsd/*.md       │
-  │  source code     │
-  │  (all projects)  │
-  └──────────────────┘
-            │
-            │  sync / lazy delta-sync on retrieval
-            ▼
-  ┌──────────────────┐
-  │  Qdrant          │
-  │  collection      │
-  │  (per-project)   │
-  └──────────────────┘
-            │
-            │  search + re-rank
-            │  (CLI context / MCP auto_retrieve)
-            ▼
-  ┌──────────────────┐
-  │  flat search +   │
-  │  hybrid lexical  │
-  │  union +         │
-  │  re-ranking      │
-  └──────────────────┘
-            │
-            │  chunk adjacency expansion
-            │  (found + ±3 adjacent + head/tail)
-            ▼
-  ┌──────────────────┐
-  │  agent context   │
-  │  (full chunks +  │
-  │   adjacent +     │
-  │   head/tail)     │
-  └──────────────────┘
-```
-
 Two loops run on their own, and neither needs your attention:
 
-- **Indexing** keeps each project's documentation and source code embedded into that project's own Qdrant collection, refreshed by a guarded lazy delta-sync on retrieval (unchanged files skipped by content hash). Code is cut at real syntactic boundaries — where a declaration or a section ends — never in the middle of a statement, and nothing is ever truncated away.
+- **Indexing** keeps each project's documentation and source code embedded into that project's own Qdrant collection, refreshed by two sync paths: the **classic sync** (CLI `setup`/`sync`) indexes every changed file in one full run, while **lazy syncs** triggered by retrieval (MCP `auto_retrieve`, CLI `context`) fire only when nothing is in flight and files really changed (unchanged files skipped by content hash). Code is cut at real syntactic boundaries — where a declaration or a section ends — never in the middle of a statement, and nothing is ever truncated away.
 - **Retrieval** happens before every answer: a hook searches across projects, ranks what it finds, and hands the agent the _whole_ context around each match — the neighbouring pieces of the same file, plus the top and bottom of that file — trimmed by a single budget that never drops the match itself.
 
 That is the whole user experience: ask a question, get the relevant context, never remember to search.
 
-1. **Auto-sync** — retrieval triggers a guarded lazy delta-sync that runs only when nothing is in flight and files really changed
+1. **Auto-sync** — refresh the index your way: run `setup`/`sync` for a full manual pass, or let retrieval keep it fresh automatically. The automatic path is a lazy delta-sync that runs in the background, only when files really changed — it never blocks a search, never runs two syncs at once, and stays gentle on the CPU even in busy sessions
 2. **Boundary-aware chunking** — code and documents are split where a declaration or a section ends, and every chunk records the decision it came from
 3. **Boosted search + hybrid union + re-ranking** — semantic similarity plus light lexical matching, rewarded for recent files, paths the query mentions, and cross-project reuse; identifier-dominant queries additionally pull identifier-bearing chunks via the lexical-intent-gated BM25 union
 4. **Adjacent-context expansion** — a match is returned together with the pieces before and after it plus the file's head and tail, then trimmed by one budget that keeps the match in full
@@ -93,7 +57,7 @@ An agent without cross-project context tends to rewrite patterns that already ex
 | 💻 **Smart code indexing**       | bge-m3-1024 with path-first (first line = file path) and weighted header SIGNATURES:/EXPORTS:/IMPORTS: — code is indexed as agents read it                                                                                                                                                                                                                              |
 | 📄 **Markdown chunking**         | Large `.md` files split at heading boundaries; overlap = guard **lines** carried only at chunk edges marked forced (default `0` = no overlap) — each chunk is a separate Qdrant point with position metadata (`split_strategy`, `end_boundary`). Zero data loss.                                                                                                        |
 | 🔧 **Chunk adjacency expansion** | **★ Unique** — every hit is grown to its real neighbours: found chunk + ±3 adjacent chunks + first/last-10-lines head/tail, fetched with ONE batched `retrieve` (`expandFlatResults`, `src/chunk-expander.js`) — at both entry points (CLI `context` and MCP `auto_retrieve`) full-file windows by default; the ±3 window and head/tail slicing remain as module dials. |
-| 🔄 **Auto-sync**                 | Lazy delta-sync triggered by retrieval: fires once (guarded by in-flight + structural file diff), indexes files missing from the collection and prunes collection orphans, skips unchanged files by content hash. Health check on Qdrant before sync. Zero manual configuration, no git hooks                                                                                                                                                       |
+| 🔄 **Auto-sync**                 | Retrieval keeps the index fresh by itself: a lazy delta-sync runs in the background after searches — only when files really changed — indexing new and updated files, pruning deleted ones, skipping unchanged files by content hash. It never blocks a search, runs one sync at a time, and stays bounded so it never saturates your CPU. Health check on Qdrant before sync. No git hooks                                                                                                                                       |
 | 🎯 **Multi-collection**          | `.mcp.json` as source of truth for COLLECTION_NAME, QDRANT_URL, QDRANT_QUANTIZATION, QDRANT_TURBO_BITS. Setup with `--collection`, `--force`, CLI flags for every command.                                                                                                                                                                                              |
 
 ## Scoring (bge-m3 flat search + hybrid lexical union + re-ranking)

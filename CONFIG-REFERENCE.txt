@@ -24,6 +24,12 @@ NOTE: value is now GUARD LINES (max 3) applied ONLY at forced split edges, not c
 GSD_QDRANT_VERBOSE    = (disabled)
 QDRANT_LEXICAL_LIMIT  = 3   (hybrid BM25 union cap: identifier-bearing chunks added to the pool on lexical-intent queries)
 GSD_QDRANT_COLOR      = auto (always | never override; default follows process.stdout.isTTY)
+GSD_QDRANT_SYNC_FILE_CAP    = 50 (lazy-sync files-per-run cap; EXCLUSIVE to the detached lazy-sync child — CLI setup/sync are never capped)
+GSD_QDRANT_SYNC_COOLDOWN_MS = 300000 (min gap between background/lazy syncs; 0 = disabled)
+GSD_QDRANT_SYNC_RSS_MAX_MB  = 2048 (lazy child RSS budget: it skips gracefully above it, deferring to the next sync)
+GSD_QDRANT_SYNC_BATCH_SIZE  = 8 (chunks per embedding batch during sync)
+GSD_QDRANT_SYNC_DEBOUNCE_MS = 15000 (idle window before a retrieval-triggered lazy sync fires)
+GSD_QDRANT_ONNX_THREADS     = (unset) (ONNX inference thread cap; only the detached lazy-sync child defaults to 2 — CLI sync and retrieval stay uncapped unless explicitly set)
 
 ================================================================
 CLI FLAGS ↔ VARIABLES

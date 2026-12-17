@@ -2,7 +2,7 @@
 
 ## 2.4.1
 
-**Patch release: retrieval-latency and serving-stability fixes — lazy sync is now fully delegated to an isolated child process, the MCP serving hot path no longer builds the embedding pipeline per call, and a killed sync child can no longer harm the MCP session.**
+**Patch release: retrieval-latency and serving-stability fixes — lazy sync is now fully delegated to an isolated child process, the MCP serving hot path no longer builds the embedding pipeline per call, a killed sync child can no longer harm the MCP session, background indexing is resource-bounded while CLI sync keeps full speed, and GSD-derivative backup directories are no longer indexed.**
 
 ### Changed — Lazy sync delegated to an isolated detached child process
 
@@ -11,15 +11,37 @@
 - **Bounded sync**: the child works in bounded batches (`GSD_QDRANT_SYNC_BATCH_SIZE`), honours the budget cap by deferring the remaining work to a later trigger, and guards its own RSS (deferral when the memory ceiling is reached) — indexing work can no longer grow unbounded inside the session.
 - **Debounced trigger**: sync triggers are debounced (`GSD_QDRANT_SYNC_DEBOUNCE_MS`), so a burst of retrievals fires at most one sync after the quiet window instead of a sync storm.
 
+### Changed — Sync resource control (background path only)
+
+- **Atomic cross-process lock**: the sync lock (`.gsd/.qdrant-sync.lock`) is now acquired with an exclusive-create flag and dead-pid reclaim — two processes can no longer both believe they hold it, and a crashed worker's lock is reclaimed automatically instead of blocking the next sync.
+- **Foreground sync waits, never overlaps**: a CLI `sync`/`context` invocation polls the lock briefly and only proceeds once no live sync holds it, so a foreground sync can never pile onto an in-flight background one.
+- **Background cooldown**: lazy sync triggers from the `context` path are subject to a cooldown window (`GSD_QDRANT_SYNC_COOLDOWN_MS`, default 5 minutes) — a burst of retrieval calls spawns at most one background child per window. The cooldown never suppresses crash recovery: if the last child was killed by a signal or died mid-flight leaving a stale lock (dead pid), the next trigger respawns regardless of the cooldown window — recovery, not busy-session spam. The same exception applies to the CLI `context` lazy trigger.
+- **Bounded budget is background-only**: the per-sync file cap with deferral applies exclusively to the detached lazy child (`boundedSync`). The CLI foreground sync is unbounded and uncapped: it processes the entire backlog in a single pass, exactly as in 2.4.0.
+- **ONNX thread cap is background-only**: the detached lazy child caps inference threads (default 2, `GSD_QDRANT_ONNX_THREADS`); CLI sync and retrieval stay on every core unless the knob is set explicitly.
+- **RSS guard precedes the lock**: the child checks its memory ceiling before acquiring the lock, so a tripped guard leaves no lock file behind.
+
 ### Changed — Serving hot path
 
 - **ONNX pipeline singleton**: the embedding pipeline is loaded once per serving process and shared across queries — no per-call pipeline construction on the retrieval hot path.
 - **stdout is strictly JSON-RPC**: the MCP stdio transport owns stdout and carries only protocol frames; all logs and progress markers go to stderr (gated by `GSD_QDRANT_VERBOSE`), so any client parser sees clean framing.
 - **Crash resilience**: if the sync child is killed mid-flight (e.g. SIGKILL), the MCP session stays alive, the stale lock is treated as released (its pid is dead), and the next retrieval spawns a fresh child that completes the sync.
 
+### Added — GSD-derivative directory exclusion
+
+- **Pattern-based `.gsd-*` pruning**: any directory whose name contains `.gsd` but is not exactly `.gsd` (e.g. `.gsd-backups`, `.gsd-archives`) is now excluded from the indexing walk. The rule is pattern-based, so future GSD-derivative variants are pruned automatically without a hardcoded list. The canonical `.gsd/` remains the only `.gsd`-named directory indexed — via the cross-project whitelist (CONTEXT, ASSESSMENT, SUMMARY, UAT, …) — so backup snapshots and diagnostic artifacts never enter the knowledge base.
+
+### Changed — Embedding model configuration
+
+- **Embedding model is now env-configurable**: `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`, and `VECTOR_NAME` override the previously hardcoded bge-m3-1024 values (defaults unchanged), and the CLI model-cache path is derived from `EMBEDDING_MODEL`. `install-model` and the sync template now read the same source, so a future model swap is a configuration change rather than a code edit.
+
+### Security
+
+- **cross-spawn 7.1.2**: bumped the transitive dependency (via `@modelcontextprotocol/sdk`) to resolve the critical Windows command-injection advisory; no API change.
+
 ### Notes
 
 - No change to the Qdrant client or query behaviour: this release runs against Qdrant 1.20 exactly as the previous release did; retrieval budgets, chunking and scoring are unchanged.
+- **Docs packaging**: the README flow banner (`docs/social-banner.png` / `.svg`) is now shipped in the published package (`docs` added to `files`), so the banner renders on npmjs.com and in installed READMEs.
 
 ## 2.4.0
 

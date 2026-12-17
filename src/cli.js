@@ -6,7 +6,10 @@
  * Architecture:
  * - Installed globally or locally via npm (bin entries)
  * - Project setup creates ONLY config files (.mcp.json, root AGENTS.md) — no git
- *   hooks anymore: auto-sync is lazy, triggered by retrieval (syncIfStale)
+ *   hooks anymore. Two sync paths: (1) CLASSIC — `setup`/`sync` run a full,
+ *   unbounded sync (v2.4.0 semantics); (2) LAZY — the MCP auto_retrieve tool
+ *   triggers a debounced, isolated sync child (bounded), and CLI `context`
+ *   spawns a classic sync in the background when files changed
  * - NO JavaScript files are copied into the project
  */
 
@@ -447,7 +450,18 @@ async function setupProject() {
 
     await sync.init();
     setupShutdownHandler();
-    const summary = await sync.syncToGsdMemory({ onProgress: progressRenderer() });
+    // Resource control: never pile the initial sync onto a live in-flight sync.
+    const locked = await lockForForegroundSync(sync);
+    if (!locked) {
+      console.error('\n❌ Initial sync skipped: another sync is still in progress — run `sync` again shortly.');
+      process.exit(1);
+    }
+    let summary;
+    try {
+      summary = await sync.syncToGsdMemory({ onProgress: progressRenderer() });
+    } finally {
+      await sync.releaseSyncLock();
+    }
     if (process.stderr.isTTY) process.stderr.write('\n');
     console.log(ok(`✅ Initial sync complete! Indexed: ${summary.total}`));
     console.log('\n' + ok('✅ Setup complete') + dim('. Use `gsd-qdrant-knowledge context <query>` to search.'));
@@ -576,7 +590,11 @@ async function uninstallProjectArtifacts() {
 
   // Note about the embedding model cache
   const home = process.env.HOME || process.env.USERPROFILE || '.';
-  const modelCachePath = join(home, '.cache', 'huggingface', 'hub', 'Xenova', 'bge-m3');
+  // Derive the cache path from the resolved model id so it follows EMBEDDING_MODEL
+  // (same source as install-model.js and the sync template) instead of hardcoding bge-m3.
+  const modelId = process.env.EMBEDDING_MODEL || 'Xenova/bge-m3';
+  const [modelOrg, modelName] = modelId.split('/');
+  const modelCachePath = join(home, '.cache', 'huggingface', 'hub', modelOrg, modelName);
   console.log(`\n💡 Embedding model cache: ${modelCachePath}`);
   console.log('   This model was pre-installed by gsd-qdrant-knowledge.');
   console.log('   If you no longer need it, you can safely delete this directory.');
@@ -816,13 +834,22 @@ async function runSync() {
 
     const { GSDKnowledgeSync } = require(templatePath);
     const sync = new GSDKnowledgeSync(config);
+    // CLI foreground sync keeps v2.4.0 semantics: NO thread cap by default (full
+    // speed, every core). The opt-in knob GSD_QDRANT_ONNX_THREADS still applies
+    // when set explicitly; the detached lazy-sync child keeps its own default cap
+    // (see gsd-qdrant-sync-child.js) — the cap belongs to the background path only.
     await sync.init();
     // Progress bar: a live bar on stderr (only when stdout/stderr is a terminal),
     // so piped/non-TTY output stays clean and integration tests are unaffected.
     const onProgress = progressRenderer();
-    // Hold the sync lock so a detached lazy-sync child is detectable by later
-    // context/retrieval calls (cross-process in-flight guard).
-    await sync.acquireSyncLock();
+    // Resource control: hold the sync lock atomically so a detached lazy-sync child
+    // is detectable by later context/retrieval calls — and never pile a foreground
+    // sync onto a live in-flight one (bounded wait, then fail loudly).
+    const locked = await lockForForegroundSync(sync);
+    if (!locked) {
+      console.error(fail('❌ Sync failed:') + ' another sync is still in progress — try again shortly.');
+      process.exit(1);
+    }
     let summary;
     try {
       summary = await sync.syncToGsdMemory({ onProgress });
@@ -839,25 +866,57 @@ async function runSync() {
 
 // ─── Context command ─────────────────────────────────────────────────
 
-// Lazy delta-sync trigger for retrieval entry points (R0xx / S05). It NEVER runs a
-// sync unless syncIfStale's two guards both pass (no in-flight sync AND real file
-// changes). Failures degrade to stderr only — a retrieval must never fail because
-// of a background sync attempt.
-async function triggerLazySync(sync) {
+// Resource control (foreground syncs): a CLI sync/setup must never pile onto a
+// live in-flight sync (detached lazy child or another CLI sync) — concurrent
+// all-core ONNX syncs saturate the machine. Wait bounded (2 min) for the holder
+// to finish, then acquire atomically. Returns true when the lock is held.
+async function lockForForegroundSync(sync) {
+  if (await sync.acquireSyncLock()) return true;
+  console.log(dim('ℹ️  Another sync is in flight — waiting for it to finish (up to 2 min)...'));
+  const deadline = Date.now() + 120000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2000));
+    if (!(await sync.isSyncLockHeld()) && (await sync.acquireSyncLock())) return true;
+  }
+  return false;
+}
+
+// Lazy delta-sync trigger for the CLI retrieval entry point (`context`). It NEVER
+// runs a sync unless both guards pass (no in-flight sync AND real file changes).
+// The spawned child is a CLASSIC sync run (unbounded, v2.4.0 semantics): the
+// bounded/capped sync is EXCLUSIVE to the isolated MCP lazy-sync child. Failures
+// degrade to stderr only — a retrieval must never fail because of a background
+// sync attempt.
+async function triggerLazySync(sync, opts = {}) {
   try {
     // Guard 1: no sync in flight (in-process flag OR a live lock from another
     // process). Guard 2: files really changed. Spawn a detached background sync
     // so CLI context latency stays unchanged; the child holds the lock, so a
     // burst of context calls triggers at most one sync (never a sync storm).
     if (await sync.isSyncInFlight()) return;
+    // Resource control: background-sync cooldown — repeated context calls must not
+    // spawn a fresh model-load + sync child every time (knob: GSD_QDRANT_SYNC_COOLDOWN_MS).
+    // Crash-recovery exception: a stale lock (dead pid) means the last child died
+    // mid-flight — respawn is recovery, so the cooldown must not suppress it.
+    if (await sync.isBackgroundSyncInCooldown() && !(await sync.isStaleSyncLock())) return;
     if (!(await sync.hasFileChangesSinceLastSync())) return;
     const { spawn } = require('node:child_process');
-    const child = spawn(process.execPath, [join(__dirname, 'cli.js'), 'sync'], {
+    // Forward the resolved collection (and --project when the caller passed one) so
+    // the background sync targets the SAME project/collection the context query
+    // just used. Without this the child fell back to the gsd_memory default and
+    // could write a full index into an unrelated collection (misdirected lazy
+    // sync — e.g. from an unrelated cwd or a --collection flag).
+    const spawnArgs = [join(__dirname, 'cli.js'), 'sync'];
+    if (opts.collectionName) spawnArgs.push('--collection', opts.collectionName);
+    if (opts.args && opts.args.project) spawnArgs.push('--project', String(opts.args.project));
+    const child = spawn(process.execPath, spawnArgs, {
       cwd: PROJECT_ROOT,
       detached: true,
       stdio: 'ignore',
     });
     child.unref();
+    // Start the background-sync cooldown window (resource control).
+    await sync.markBackgroundSync();
   } catch (err) {
     console.error(`[qdrant] lazy sync skipped: ${err && err.message ? err.message : String(err)}`);
   }
@@ -1086,7 +1145,7 @@ async function runContext(query) {
   // Default CLI output stays terse (table + correlated index); the agent receives real
   // chunk content through MCP auto_retrieve, so the CLI dump is opt-in (R008).
   if (!showContent) {
-    await triggerLazySync(sync);
+    await triggerLazySync(sync, { collectionName, args });
     return;
   }
   try {
@@ -1117,7 +1176,7 @@ async function runContext(query) {
   } catch (contentErr) {
     // Silent failure — content section omitted
   }
-  await triggerLazySync(sync);
+  await triggerLazySync(sync, { collectionName, args });
 }
 
 // ─── Command registry (single source of truth for the help catalog — D010) ─
